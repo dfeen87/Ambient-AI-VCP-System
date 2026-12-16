@@ -1,0 +1,67 @@
+name: Supply Chain Assurance
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-deny-sbom:
+    name: Cargo Audit, Cargo Deny, Workflow Hygiene & SPDX SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Security advisory scan (cargo-audit)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: License, ban, and source policy enforcement (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --locked
+          manifest-path: ./Cargo.toml
+
+      - name: Generate SPDX Software Bill of Materials (SBOM)
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: "."
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: "false"
+
+      - name: Validate workflow least-privilege and SHA-pinning hygiene
+        run: |
+          python3 - <<'EOF'
+import glob, re
+
+workflows = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/*/*.yml"))
+assert len(workflows) >= 7, f"expected >=7 workflow/action files, got {len(workflows)}"
+for path in workflows:
+    txt = open(path).read()
+    assert "pull_request_target" not in txt, f"disallowed pull_request_target in {path}"
+    for line in txt.splitlines():
+        m = re.search(r"uses:\s*([^\s#]+)", line)
+        if m:
+            ref = m.group(1)
+            if ref.startswith("./"):
+                continue
+            assert re.search(r"@[0-9a-f]{40}$", ref), f"unpinned third-party action in {path}: {ref}"
+    if "/workflows/" in path:
+        assert "permissions:" in txt, f"missing explicit permissions in {path}"
+print(f"Validated SHA pinning & least-privilege permissions across {len(workflows)} workflow/action files")
+EOF
+
+      - name: Upload SPDX SBOM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ambient-vcp-sbom
+          path: sbom.spdx.json
+          if-no-files-found: error

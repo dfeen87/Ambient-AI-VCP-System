@@ -1,0 +1,97 @@
+name: Runtime Qualification
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-runtime:
+    name: Native WasmEdge Runtime Qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "true"
+          cache_prefix: "wasm-rt"
+
+      - name: Run wasm-engine with WasmEdge 0.13.5 runtime enabled
+        run: cargo test --locked -p wasm-engine --features wasm-runtime --verbose
+
+  gateway-and-continuity:
+    name: Protected Gateway, Proxy & Multi-Backhaul Continuity
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "false"
+          cache_prefix: "node-rt"
+
+      - name: Run ambient-node library, offline protection, gateway, and continuity tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p ambient-node --lib --verbose
+          cargo test --locked -p ambient-node --test phase4a_protected_offline_test --test phase4b_gateway_continuity_test --verbose
+
+  docker-runtime:
+    name: Docker Image Build, Startup & Health Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Start native PostgreSQL for container startup smoke test
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql postgresql-client
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD 'postgres';"
+          sudo -u postgres createdb ambient_vcp_docker
+
+      - name: Build production Docker image
+        run: docker build -t ambient-vcp-api:ci-qual .
+
+      - name: Verify runtime utilities (wget) and WasmEdge shared library
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /usr/bin/which ambient-vcp-api:ci-qual wget
+          docker run --rm --entrypoint /sbin/ldconfig ambient-vcp-api:ci-qual -p | grep -F "libwasmedge.so"
+
+      - name: Boot container, apply migrations, and verify health endpoint via in-container wget
+        run: |
+          set -euo pipefail
+          trap 'docker logs ambient-vcp-smoke || true; docker rm -f ambient-vcp-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name ambient-vcp-smoke --network host \
+            -e PORT=10000 \
+            -e DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/ambient_vcp_docker" \
+            -e JWT_SECRET="ci-smoke-jwt-secret-0123456789abcdef0123456789" \
+            -e REFRESH_TOKEN_PEPPER="ci-smoke-refresh-pepper-0123456789abcdef" \
+            -e API_KEY_PEPPER="ci-smoke-api-key-pepper-0123456789abcdef" \
+            ambient-vcp-api:ci-qual
+
+          for i in $(seq 1 30); do
+            if docker exec ambient-vcp-smoke wget -q -O - http://127.0.0.1:10000/api/v1/health; then
+              echo ""
+              echo "Container health check passed on attempt ${i}"
+              sudo -u postgres psql -d ambient_vcp_docker -c "SELECT COUNT(*) AS container_applied_migrations FROM _sqlx_migrations;"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Container failed health check within 30s" >&2
+          exit 1

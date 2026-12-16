@@ -1,0 +1,74 @@
+name: Resilience Simulation
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  deterministic-simulation:
+    name: Deterministic Comparative Simulation & Replay Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "false"
+          cache_prefix: "sim-qual"
+
+      - name: Run deterministic comparative simulation and verify replay invariance
+        run: |
+          set -euo pipefail
+          normalize_json() {
+            python3 -c '
+import json, hashlib, sys
+d = json.load(open(sys.argv[1]))
+for s in d["scenarios"]:
+    s["baseline_v3_2_0"].pop("recovery_latency_us", None)
+    s["candidate_v4_0_0"].pop("recovery_latency_us", None)
+print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
+' "$1"
+          }
+
+          COMMITTED_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
+          cargo test --locked -p mesh-coordinator --test phase4b_simulation_campaign -- --nocapture
+          RUN1_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
+          cp docs/qualification/phase4b/simulation_results.json /tmp/sim_run1.json
+
+          cargo test --locked -p mesh-coordinator --test phase4b_simulation_campaign -- --nocapture
+          RUN2_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
+
+          echo "Committed canonical digest: ${COMMITTED_HASH}"
+          echo "Replay #1 canonical digest: ${RUN1_HASH}"
+          echo "Replay #2 canonical digest: ${RUN2_HASH}"
+          test "${RUN1_HASH}" = "${RUN2_HASH}"
+          test "${RUN1_HASH}" = "${COMMITTED_HASH}"
+
+          python3 - <<'EOF'
+import json
+d = json.load(open("docs/qualification/phase4b/simulation_results.json"))
+assert len(d["scenarios"]) == 9
+for s in d["scenarios"]:
+    c = s["candidate_v4_0_0"]
+    assert c["unsafe_acceptance"] == 0, f"{s['scenario_id']} had unsafe_acceptance"
+    assert c["invalid_result_acceptance"] == 0, f"{s['scenario_id']} accepted invalid result"
+print(f"Verified 9 scenarios at git SHA ${GITHUB_SHA}: zero unsafe acceptances")
+EOF
+          sha256sum docs/qualification/phase4b/simulation_results.json > /tmp/sim_evidence.sha256
+
+      - name: Upload simulation evidence artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: phase4b-simulation-evidence
+          path: |
+            docs/qualification/phase4b/simulation_results.json
+            /tmp/sim_evidence.sha256
+          if-no-files-found: error

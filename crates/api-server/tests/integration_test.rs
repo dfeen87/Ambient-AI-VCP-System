@@ -10,6 +10,14 @@ use uuid::Uuid;
 // To run full integration tests with a real database:
 // TEST_DATABASE_URL=postgres://user:pass@localhost/test_db cargo test --test integration_test
 
+fn require_test_db_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect(
+            "TEST_DATABASE_URL or DATABASE_URL must be set — database tests cannot skip silently",
+        )
+}
+
 async fn ensure_test_user(pool: &PgPool, user_id: Uuid) -> Uuid {
     sqlx::query(
         r#"
@@ -410,13 +418,7 @@ fn test_task_validation_connect_only_rejects_invalid_min_nodes() {
 
 #[tokio::test]
 async fn test_pending_task_captures_newly_registered_node() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_pending_task_captures_newly_registered_node — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -491,13 +493,7 @@ async fn test_pending_task_captures_newly_registered_node() {
 
 #[tokio::test]
 async fn test_completed_task_marks_assignments_disconnected() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_completed_task_marks_assignments_disconnected — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -601,13 +597,7 @@ async fn test_completed_task_marks_assignments_disconnected() {
 
 #[tokio::test]
 async fn test_task_assignment_uses_universal_node_type_any() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_task_assignment_uses_universal_node_type_any — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -683,13 +673,7 @@ async fn test_task_assignment_uses_universal_node_type_any() {
 
 #[tokio::test]
 async fn test_task_assignment_excludes_non_matching_node_types() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_task_assignment_excludes_non_matching_node_types — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -763,23 +747,26 @@ async fn test_task_assignment_excludes_non_matching_node_types() {
         .expect("cleanup tables after integration test");
 }
 
-// Database-dependent tests are commented out
-// Uncomment and run with TEST_DATABASE_URL set to test with real database
-
-/*
-mod common;
-use api_server::state::AppState;
-use std::sync::Arc;
-
-/// Test state - register node
 #[tokio::test]
-#[ignore] // Requires TEST_DATABASE_URL
 async fn test_state_register_node() {
-    let pool = common::create_test_pool().await;
-    let state = Arc::new(AppState::new(pool.clone()));
+    let db_url = require_test_db_url();
+    let pool = PgPool::connect(&db_url)
+        .await
+        .expect("connect to postgres for integration test");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrations should apply cleanly");
+    sqlx::query("TRUNCATE TABLE task_assignments, tasks, nodes, users CASCADE")
+        .execute(&pool)
+        .await
+        .expect("cleanup tables before integration test");
 
+    let state = AppState::new(Some(pool.clone()));
+    let owner_id = ensure_test_user(&pool, Uuid::new_v4()).await;
+    let node_id = format!("test-node-{}", Uuid::new_v4());
     let node_reg = NodeRegistration {
-        node_id: "test-node-001".to_string(),
+        node_id: node_id.clone(),
         region: "us-west".to_string(),
         node_type: "compute".to_string(),
         capabilities: NodeCapabilities {
@@ -791,25 +778,21 @@ async fn test_state_register_node() {
         observability_port: None,
     };
 
-    let node_info = state.register_node(node_reg).await.unwrap();
-    assert_eq!(node_info.node_id, "test-node-001");
+    let node_info = state.register_node(node_reg, owner_id).await.unwrap();
+    assert_eq!(node_info.node_id, node_id);
     assert_eq!(node_info.region, "us-west");
     assert_eq!(node_info.health_score, 100.0);
 
-    common::cleanup_test_db(&pool).await;
+    sqlx::query("TRUNCATE TABLE task_assignments, tasks, nodes, users CASCADE")
+        .execute(&pool)
+        .await
+        .expect("cleanup tables after integration test");
 }
-*/
 
 /// Test that deleting a node marks task assignments as disconnected and attempts reassignment
 #[tokio::test]
 async fn test_node_deletion_disconnects_tasks_and_reassigns() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_node_deletion_disconnects_tasks_and_reassigns — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -957,13 +940,7 @@ async fn test_node_deletion_disconnects_tasks_and_reassigns() {
 /// Test that when a node is deleted, tasks revert to pending if no fallback nodes are available
 #[tokio::test]
 async fn test_node_deletion_reverts_task_to_pending_without_fallback() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_node_deletion_reverts_task_to_pending_without_fallback — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -1063,13 +1040,7 @@ async fn test_node_deletion_reverts_task_to_pending_without_fallback() {
 /// task reverts to pending and no longer shows the rejected node as connected.
 #[tokio::test]
 async fn test_node_rejection_disconnects_task_assignments() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_node_rejection_disconnects_task_assignments — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -1195,13 +1166,7 @@ async fn test_node_rejection_disconnects_task_assignments() {
 ///   6. The heartbeat return value must report `active_tasks > 0`.
 #[tokio::test]
 async fn test_heartbeat_triggers_pending_task_assignment() {
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_heartbeat_triggers_pending_task_assignment — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -1349,13 +1314,7 @@ async fn test_phase4a_db_submit_task_result_enforces_context_bound_proof() {
         EXPERIMENTAL_COMMITMENT_CIRCUIT_ID,
     };
 
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_phase4a_db_submit_task_result_enforces_context_bound_proof — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url)
         .await
@@ -1582,13 +1541,7 @@ async fn test_phase4b_db_governance_restart_receipts_and_concurrency() {
         EXPERIMENTAL_COMMITMENT_CIRCUIT_ID,
     };
 
-    let db_url = match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            println!("Skipping test_phase4b_db_governance_restart_receipts_and_concurrency — no TEST_DATABASE_URL set");
-            return;
-        }
-    };
+    let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url).await.expect("connect to postgres");
     sqlx::migrate!("./migrations")

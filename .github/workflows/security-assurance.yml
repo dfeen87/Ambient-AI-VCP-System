@@ -1,0 +1,43 @@
+name: Security Assurance
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-suite:
+    name: Adversarial, Mutation & Context-Binding Security Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "false"
+          cache_prefix: "sec-suite"
+
+      - name: Run adversarial governance and bounded mutation-sensitivity tests
+        run: |
+          cargo test --locked -p trust-governance --test adversarial_governance_test --test security_mutation_sensitivity_test -- --nocapture
+
+      - name: Run Groth16 commitment-consistency & fail-closed VK tests
+        run: |
+          cargo test --locked -p zk-prover -- --nocapture
+
+      - name: Run offline hybrid PQ, structured egress, gateway, and proxy adversarial tests
+        run: |
+          cargo test --locked -p ambient-node --test phase4a_protected_offline_test --test phase4b_gateway_continuity_test -- --nocapture
+
+      - name: Run coordinator context-binding, receipt attribution, and reassignment tests
+        run: |
+          cargo test --locked -p mesh-coordinator --test phase4a_context_execution_test --test phase4b_reassignment_test -- --nocapture
+
+      - name: Run API proof-context downgrade prevention unit suite
+        run: |
+          cargo test --locked -p api-server --test phase4a_proof_context_test -- --nocapture

@@ -303,4 +303,74 @@ mod tests {
             assert!(err.to_string().contains("outside allowed roots"));
         });
     }
+
+    #[cfg(feature = "wasm-runtime")]
+    #[test]
+    fn test_wasmedge_positive_execution_and_negative_sandbox_boundaries() {
+        // Minimal valid WASM binary exporting `compute() -> i32 { 42 }`.
+        const VALID_WASM_RETURN_42: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type section: () -> i32
+            0x03, 0x02, 0x01, 0x00, // func section: [0]
+            0x07, 0x0b, 0x01, 0x07, b'c', b'o', b'm', b'p', b'u', b't', b'e', 0x00,
+            0x00, // export "compute" -> func 0
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b, // code: i32.const 42; end
+        ];
+
+        let tmp_dir = std::path::PathBuf::from("./tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let valid_path = tmp_dir.join(format!("valid_42_{}.wasm", std::process::id()));
+        let bad_path = tmp_dir.join(format!("corrupt_{}.wasm", std::process::id()));
+        std::fs::write(&valid_path, VALID_WASM_RETURN_42).unwrap();
+        std::fs::write(&bad_path, b"not-a-valid-wasm-module").unwrap();
+
+        with_allowed_roots("./tmp", || {
+            let engine = WasmEngine::new(WasmRuntime::WasmEdge, SandboxLimits::default());
+            let rt = tokio::runtime::Runtime::new().unwrap();
+
+            // 1. Positive native WasmEdge execution witness
+            let (ok_res, trace) = rt
+                .block_on(engine.execute_with_trace(WasmCall {
+                    module_path: valid_path.to_string_lossy().to_string(),
+                    function_name: "compute".to_string(),
+                    inputs: vec![],
+                }))
+                .expect("valid WASM execution should succeed");
+            assert!(ok_res.success, "expected success, got: {:?}", ok_res.error);
+            assert_eq!(ok_res.output, 42i32.to_le_bytes());
+            assert_eq!(trace.outputs, 42i32.to_le_bytes());
+
+            // 2. Negative: non-existent exported function must return success=false
+            let bad_fn = rt
+                .block_on(engine.execute(WasmCall {
+                    module_path: valid_path.to_string_lossy().to_string(),
+                    function_name: "nonexistent_export".to_string(),
+                    inputs: vec![],
+                }))
+                .expect("unknown export returns WasmResult");
+            assert!(!bad_fn.success);
+            assert!(bad_fn.error.is_some());
+
+            // 3. Negative: invalid/corrupt WASM bytecode fails validation cleanly
+            let bad_mod = rt.block_on(engine.execute(WasmCall {
+                module_path: bad_path.to_string_lossy().to_string(),
+                function_name: "compute".to_string(),
+                inputs: vec![],
+            }));
+            assert!(bad_mod.is_err());
+
+            // 4. Negative: path outside WASM_ALLOWED_ROOTS rejected
+            let escape_res = rt
+                .block_on(engine.execute(WasmCall {
+                    module_path: "./Cargo.toml".to_string(),
+                    function_name: "compute".to_string(),
+                    inputs: vec![],
+                }))
+                .unwrap();
+            assert!(!escape_res.success);
+        });
+
+        let _ = std::fs::remove_file(&valid_path);
+        let _ = std::fs::remove_file(&bad_path);
+    }
 }
