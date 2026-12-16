@@ -557,7 +557,7 @@ fn host_wasi_proc_exit(
     inputs: Vec<WasmValue>,
     _data: *mut std::os::raw::c_void,
 ) -> std::result::Result<Vec<WasmValue>, HostFuncError> {
-    let code = inputs.first().map(|v| v.to_i32()).unwrap_or(1);
+    let code = inputs.first().map(|v| v.to_i32() as u32).unwrap_or(1);
     Err(HostFuncError::User(code))
 }
 
