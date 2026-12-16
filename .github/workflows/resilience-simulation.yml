@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e6cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -28,14 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           normalize_json() {
-            python3 -c '
-import json, hashlib, sys
-d = json.load(open(sys.argv[1]))
-for s in d["scenarios"]:
-    s["baseline_v3_2_0"].pop("recovery_latency_us", None)
-    s["candidate_v4_0_0"].pop("recovery_latency_us", None)
-print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
-' "$1"
+            python3 -c 'import json, hashlib, sys; d = json.load(open(sys.argv[1])); [s[k].pop("recovery_latency_us", None) for s in d["scenarios"] for k in ("baseline_v3_2_0", "candidate_v4_0_0")]; print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())' "$1"
           }
 
           COMMITTED_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
@@ -52,16 +45,16 @@ print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
           test "${RUN1_HASH}" = "${RUN2_HASH}"
           test "${RUN1_HASH}" = "${COMMITTED_HASH}"
 
-          python3 - <<'EOF'
-import json
-d = json.load(open("docs/qualification/phase4b/simulation_results.json"))
-assert len(d["scenarios"]) == 9
-for s in d["scenarios"]:
-    c = s["candidate_v4_0_0"]
-    assert c["unsafe_acceptance"] == 0, f"{s['scenario_id']} had unsafe_acceptance"
-    assert c["invalid_result_acceptance"] == 0, f"{s['scenario_id']} accepted invalid result"
-print(f"Verified 9 scenarios at git SHA ${GITHUB_SHA}: zero unsafe acceptances")
-EOF
+          python3 -c '
+          import json, os, sys
+          d = json.load(open("docs/qualification/phase4b/simulation_results.json"))
+          assert len(d["scenarios"]) == 9
+          for s in d["scenarios"]:
+              c = s["candidate_v4_0_0"]
+              assert c["unsafe_acceptance"] == 0, s["scenario_id"]
+              assert c["invalid_result_acceptance"] == 0, s["scenario_id"]
+          print("Verified 9 scenarios at git SHA", os.environ.get("GITHUB_SHA", "local"), ": zero unsafe acceptances")
+          '
           sha256sum docs/qualification/phase4b/simulation_results.json > /tmp/sim_evidence.sha256
 
       - name: Upload simulation evidence artifact
