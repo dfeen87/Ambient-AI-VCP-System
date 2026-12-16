@@ -56,8 +56,8 @@ struct ProfileMetrics {
     adversarial_rejected: usize,
     unsafe_acceptance: usize,
     total_operations: usize,
-    legitimate_availability: f64,
-    adversarial_rejection_rate: f64,
+    legitimate_availability: Option<f64>,
+    adversarial_rejection_rate: Option<f64>,
     deadline_compliant_completions: usize,
     deadline_total_tasks: usize,
     min_modeled_compromise_cost: usize,
@@ -81,8 +81,8 @@ impl ProfileMetrics {
             adversarial_rejected: 0,
             unsafe_acceptance: 0,
             total_operations: 0,
-            legitimate_availability: 0.0,
-            adversarial_rejection_rate: 0.0,
+            legitimate_availability: None,
+            adversarial_rejection_rate: None,
             deadline_compliant_completions: 0,
             deadline_total_tasks: 0,
             min_modeled_compromise_cost: 0,
@@ -128,14 +128,14 @@ impl ProfileMetrics {
             self.total_operations
         );
         self.legitimate_availability = if self.legitimate_attempted > 0 {
-            self.correct_legitimate_accepted as f64 / self.legitimate_attempted as f64
+            Some(self.correct_legitimate_accepted as f64 / self.legitimate_attempted as f64)
         } else {
-            1.0
+            None
         };
         self.adversarial_rejection_rate = if self.adversarial_attempted > 0 {
-            self.adversarial_rejected as f64 / self.adversarial_attempted as f64
+            Some(self.adversarial_rejected as f64 / self.adversarial_attempted as f64)
         } else {
-            1.0
+            None
         };
         self
     }

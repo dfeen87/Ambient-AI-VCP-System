@@ -1,6 +1,6 @@
 # First-Principles Comparative Simulation Report (`v3.2.0` vs `v4.0.0`)
 
-> **Scientific qualification correction — implementation pending:** The table and conclusions below include hardcoded assumptions and are not a validated version-to-version comparison. Profile-level tier labels do not establish the provenance of each metric. Baseline outcomes are modeled, not measured executions of the pinned baseline. Some candidate deadline, retention, compromise-cost and outcome values are assigned rather than observed; zero-attempt rates and invalid-result counts are not reliable. S9 does not exercise worker-crash reassignment. Treat the existing JSON and replay as historical artifacts, not corrected experimental evidence, until the obligations in `SCIENTIFIC_INTEGRITY_FOLLOWUP.md` are completed and replayed.
+> **Scientific qualification correction — implementation pending:** The table and conclusions below include hardcoded assumptions and are not a validated version-to-version comparison. Profile-level tier labels do not establish the provenance of each metric. Baseline outcomes are modeled, not measured executions of the pinned baseline. Some candidate deadline, retention, compromise-cost and outcome values are assigned rather than observed; invalid-result counts are not reliable. S9 does not exercise worker-crash reassignment. Treat the existing JSON and replay as historical artifacts, not corrected experimental evidence, until the obligations in `SCIENTIFIC_INTEGRITY_FOLLOWUP.md` are completed and replayed.
 
 **Executable Campaign Source:** `crates/mesh-coordinator/tests/phase4b_simulation_campaign.rs`  
 **Machine-Readable Results:** `docs/qualification/phase4b/simulation_results.json`  
@@ -30,6 +30,7 @@ Across each scenario, every evaluated operation falls into `total_operations = l
 Denominators are preserved explicitly:
 - **Legitimate Availability:** `correct_legitimate_accepted / legitimate_attempted`
 - **Adversarial Rejection Rate:** `adversarial_rejected / adversarial_attempted`
+- Both rates are `null` when their denominator is zero; no successes are inferred from an empty population.
 
 ---
 
