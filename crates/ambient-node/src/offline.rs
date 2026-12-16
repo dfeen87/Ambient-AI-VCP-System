@@ -9,6 +9,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use trust_governance::{
+    CanonicalEncoder, CredentialEnrollment, HybridAuthError, HybridKeyPair, HybridSignatureBundle,
+    Permission, SecurityProfile, TrustRegistry, DOMAIN_HYBRID_PEER_SYNC_V1,
+    DOMAIN_HYBRID_SESSION_LEASE_V1,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Protocol {
@@ -74,16 +79,152 @@ pub struct EgressPolicy {
     pub allowed_destinations: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+/// Canonical SHA3-256 digest of an [`EgressPolicy`] used for contextual session binding
+/// and policy version conflict detection.
+pub fn egress_policy_canonical_digest(policy: &EgressPolicy) -> [u8; 32] {
+    let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-EGRESS-POLICY-V1");
+    enc.push_str(&policy.id);
+    enc.push_u64(policy.allowed_destinations.len() as u64);
+    for dest in &policy.allowed_destinations {
+        enc.push_str(dest);
+    }
+    enc.sha3_256()
+}
+
+pub fn egress_policy_canonical_digest_hex(policy: &EgressPolicy) -> String {
+    egress_policy_canonical_digest(policy)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Protected Phase 4A session lease claims bound to authorization epoch, nonce,
+/// and canonical egress policy digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtectedSessionLeaseClaims {
+    pub session_id: String,
+    pub egress_policy_id: String,
+    pub egress_policy_digest: [u8; 32],
+    pub authorization_epoch: u64,
+    pub nonce: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub max_duration_secs: u64,
+    pub max_bandwidth_mbps: u64,
+    pub allowed_protocols: Vec<Protocol>,
+}
+
+impl ProtectedSessionLeaseClaims {
+    pub fn canonical_payload(&self) -> Vec<u8> {
+        let mut enc = CanonicalEncoder::new(DOMAIN_HYBRID_SESSION_LEASE_V1);
+        enc.push_str(&self.session_id);
+        enc.push_str(&self.egress_policy_id);
+        enc.push_bytes(&self.egress_policy_digest);
+        enc.push_u64(self.authorization_epoch);
+        enc.push_str(&self.nonce);
+        enc.push_u64(self.issued_at);
+        enc.push_u64(self.expires_at);
+        enc.push_u64(self.max_duration_secs);
+        enc.push_u64(self.max_bandwidth_mbps);
+        enc.push_u64(self.allowed_protocols.len() as u64);
+        for proto in &self.allowed_protocols {
+            enc.push_str(&format!("{proto:?}"));
+        }
+        enc.finish()
+    }
+}
+
+/// Protected Phase 4A session lease carrying conjunctive Ed25519 + ML-DSA-65 authorization.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtectedSessionLease {
+    pub claims: ProtectedSessionLeaseClaims,
+    pub signature: HybridSignatureBundle,
+}
+
+impl ProtectedSessionLease {
+    pub fn sign(
+        key_id: impl Into<String>,
+        claims: ProtectedSessionLeaseClaims,
+        key_pair: &HybridKeyPair,
+    ) -> Result<Self, HybridAuthError> {
+        let payload = claims.canonical_payload();
+        let signature = key_pair.sign_protected(
+            key_id,
+            claims.authorization_epoch,
+            claims.nonce.clone(),
+            claims.expires_at,
+            &payload,
+        )?;
+        Ok(Self { claims, signature })
+    }
+
+    pub fn verify_with_registry(
+        &self,
+        registry: &mut TrustRegistry,
+        now_epoch_secs: u64,
+    ) -> Result<(), &'static str> {
+        if self.claims.authorization_epoch != registry.current_epoch() {
+            return Err("cross-epoch protected lease rejected");
+        }
+        if self.signature.epoch != self.claims.authorization_epoch
+            || self.signature.expires_at != self.claims.expires_at
+            || self.signature.nonce != self.claims.nonce
+        {
+            return Err("lease signature metadata mismatch");
+        }
+        let payload = self.claims.canonical_payload();
+        registry
+            .verify_authorized_action(
+                &self.signature,
+                &payload,
+                Permission::AuthorizeSession,
+                now_epoch_secs,
+            )
+            .map(|_| ())
+            .map_err(|_| "protected lease authorization failed")
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LocalPolicyCache {
     pub allowed_protocols: HashSet<Protocol>,
     pub egress_policies: HashMap<String, EgressPolicy>,
     pub verification_keys: HashMap<String, Vec<u8>>,
     pub lease_metadata: HashMap<String, SessionLeaseClaims>,
+    pub security_profile: SecurityProfile,
+    pub trust_registry: Option<TrustRegistry>,
     offline_read_only: bool,
 }
 
+impl Default for LocalPolicyCache {
+    fn default() -> Self {
+        Self {
+            allowed_protocols: HashSet::new(),
+            egress_policies: HashMap::new(),
+            verification_keys: HashMap::new(),
+            lease_metadata: HashMap::new(),
+            security_profile: SecurityProfile::LegacyClassical,
+            trust_registry: None,
+            offline_read_only: false,
+        }
+    }
+}
+
 impl LocalPolicyCache {
+    /// Construct a policy cache configured for the Phase 4A [`SecurityProfile::ProtectedHybridPq`]
+    /// profile backed by a governed [`TrustRegistry`].
+    pub fn new_protected(trust_registry: TrustRegistry) -> Self {
+        Self {
+            allowed_protocols: HashSet::new(),
+            egress_policies: HashMap::new(),
+            verification_keys: HashMap::new(),
+            lease_metadata: HashMap::new(),
+            security_profile: SecurityProfile::ProtectedHybridPq,
+            trust_registry: Some(trust_registry),
+            offline_read_only: false,
+        }
+    }
+
     pub fn set_offline_read_only(&mut self, value: bool) {
         self.offline_read_only = value;
     }
@@ -91,6 +232,14 @@ impl LocalPolicyCache {
     pub fn upsert_egress_policy(&mut self, policy: EgressPolicy) -> Result<(), &'static str> {
         if self.offline_read_only {
             return Err("cache is read-only in offline mode");
+        }
+        let version = self.trust_registry.as_ref().map(|_| 1u64).unwrap_or(1u64);
+        if let Some(registry) = self.trust_registry.as_mut() {
+            let digest_hex = egress_policy_canonical_digest_hex(&policy);
+            let epoch = registry.current_epoch();
+            registry
+                .reconcile_policy_version(&policy.id, version, &digest_hex, epoch)
+                .map_err(|_| "policy version conflict in trust registry")?;
         }
         self.egress_policies.insert(policy.id.clone(), policy);
         Ok(())
@@ -104,6 +253,9 @@ impl LocalPolicyCache {
         if self.offline_read_only {
             return Err("cache is read-only in offline mode");
         }
+        if self.security_profile == SecurityProfile::ProtectedHybridPq {
+            return Err("protected profile requires governed TrustRegistry credential admission");
+        }
         self.verification_keys.insert(key_id.into(), key);
         Ok(())
     }
@@ -111,6 +263,9 @@ impl LocalPolicyCache {
     pub fn store_lease_metadata(&mut self, lease: &SessionLease) -> Result<(), &'static str> {
         if self.offline_read_only {
             return Err("cache is read-only in offline mode");
+        }
+        if self.security_profile == SecurityProfile::ProtectedHybridPq {
+            return Err("legacy lease metadata cannot be stored in protected mode");
         }
         self.lease_metadata
             .insert(lease.claims.session_id.clone(), lease.claims.clone());
@@ -284,6 +439,9 @@ impl BackhaulMonitor for StaticBackhaulMonitor {
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
     pub lease: SessionLease,
+    pub security_profile: SecurityProfile,
+    pub authorization_epoch: Option<u64>,
+    pub egress_policy_digest: Option<[u8; 32]>,
     pub started_at: u64,
     pub last_heartbeat_at: u64,
     pub bytes_sent: u64,
@@ -340,6 +498,12 @@ impl LocalSessionManager {
     }
 
     pub fn activate_session(&mut self, lease: SessionLease, now: u64) -> Result<(), &'static str> {
+        if self.cache.security_profile == SecurityProfile::ProtectedHybridPq {
+            return Err(
+                "legacy classical session lease rejected under protected hybrid PQ profile",
+            );
+        }
+
         let key = self
             .cache
             .verification_keys
@@ -372,6 +536,9 @@ impl LocalSessionManager {
             lease.claims.session_id.clone(),
             ActiveSession {
                 lease: lease.clone(),
+                security_profile: SecurityProfile::LegacyClassical,
+                authorization_epoch: None,
+                egress_policy_digest: None,
                 started_at: now,
                 last_heartbeat_at: now,
                 bytes_sent: 0,
@@ -381,6 +548,96 @@ impl LocalSessionManager {
             "session_activated",
             lease.claims.session_id,
             "lease accepted",
+            0,
+            now,
+        );
+        Ok(())
+    }
+
+    /// Activate an offline session under the Phase 4A [`SecurityProfile::ProtectedHybridPq`] profile.
+    ///
+    /// Enforces:
+    /// - Protected profile active (never allows classical-only fallback).
+    /// - Conjunctive Ed25519 + ML-DSA-65 verification against a governed [`TrustRegistry`] credential
+    ///   with [`Permission::AuthorizeSession`].
+    /// - Strict authorization epoch matching and replay protection.
+    /// - Policy existence and canonical `egress_policy_digest` contextual binding.
+    pub fn activate_protected_session(
+        &mut self,
+        lease: ProtectedSessionLease,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if self.cache.security_profile != SecurityProfile::ProtectedHybridPq {
+            return Err("protected session requires ProtectedHybridPq security profile");
+        }
+
+        let policy_digest = {
+            let policy = self
+                .cache
+                .egress_policies
+                .get(&lease.claims.egress_policy_id)
+                .ok_or("missing egress policy")?;
+
+            if policy.allowed_destinations.is_empty() {
+                return Err("egress policy has no destinations");
+            }
+
+            let digest = egress_policy_canonical_digest(policy);
+            if digest != lease.claims.egress_policy_digest {
+                return Err("lease egress_policy_digest does not match local policy");
+            }
+            digest
+        };
+
+        if lease
+            .claims
+            .allowed_protocols
+            .iter()
+            .any(|protocol| !self.cache.allowed_protocols.contains(protocol))
+        {
+            return Err("lease protocol exceeds local allowlist");
+        }
+
+        let registry = self
+            .cache
+            .trust_registry
+            .as_mut()
+            .ok_or("missing trust registry in protected mode")?;
+        lease.verify_with_registry(registry, now)?;
+
+        let legacy_projection = SessionLease {
+            key_id: lease.signature.signer_key_id.clone(),
+            claims: SessionLeaseClaims {
+                session_id: lease.claims.session_id.clone(),
+                egress_policy_id: lease.claims.egress_policy_id.clone(),
+                issued_at: lease.claims.issued_at,
+                expires_at: lease.claims.expires_at,
+                max_duration_secs: lease.claims.max_duration_secs,
+                max_bandwidth_mbps: lease.claims.max_bandwidth_mbps,
+                allowed_protocols: lease.claims.allowed_protocols.clone(),
+            },
+            signature: Vec::new(),
+        };
+
+        self.sessions.insert(
+            lease.claims.session_id.clone(),
+            ActiveSession {
+                lease: legacy_projection,
+                security_profile: SecurityProfile::ProtectedHybridPq,
+                authorization_epoch: Some(lease.claims.authorization_epoch),
+                egress_policy_digest: Some(policy_digest),
+                started_at: now,
+                last_heartbeat_at: now,
+                bytes_sent: 0,
+            },
+        );
+        let _ = self.audit_queue.append(
+            "protected_session_activated",
+            lease.claims.session_id,
+            format!(
+                "hybrid PQ lease accepted at epoch {}",
+                lease.claims.authorization_epoch
+            ),
             0,
             now,
         );
@@ -401,6 +658,18 @@ impl LocalSessionManager {
 
         let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
 
+        if session.security_profile == SecurityProfile::ProtectedHybridPq {
+            let registry = self
+                .cache
+                .trust_registry
+                .as_ref()
+                .ok_or("missing trust registry in protected mode")?;
+            if session.authorization_epoch != Some(registry.current_epoch()) {
+                self.sessions.remove(session_id);
+                return Err("protected session invalidated by epoch transition");
+            }
+        }
+
         if now >= session.lease.claims.expires_at {
             self.sessions.remove(session_id);
             return Err("lease expired");
@@ -420,6 +689,11 @@ impl LocalSessionManager {
             .egress_policies
             .get(&session.lease.claims.egress_policy_id)
             .ok_or("missing egress policy")?;
+        if let Some(expected_digest) = session.egress_policy_digest {
+            if egress_policy_canonical_digest(policy) != expected_digest {
+                return Err("egress policy digest mismatch");
+            }
+        }
         if !policy
             .allowed_destinations
             .iter()
@@ -453,6 +727,18 @@ impl LocalSessionManager {
 
     pub fn heartbeat(&mut self, session_id: &str, now: u64) -> Result<(), &'static str> {
         let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
+
+        if session.security_profile == SecurityProfile::ProtectedHybridPq {
+            let registry = self
+                .cache
+                .trust_registry
+                .as_ref()
+                .ok_or("missing trust registry in protected mode")?;
+            if session.authorization_epoch != Some(registry.current_epoch()) {
+                self.sessions.remove(session_id);
+                return Err("protected session invalidated by epoch transition");
+            }
+        }
         session.last_heartbeat_at = now;
         let _ = self
             .audit_queue
@@ -519,6 +805,10 @@ impl LocalSessionManager {
     /// The number of new egress policies applied, or an error if the
     /// integrity check fails.
     pub fn import_peer_sync(&mut self, msg: &PeerPolicySyncMessage) -> Result<usize, &'static str> {
+        if self.cache.security_profile == SecurityProfile::ProtectedHybridPq {
+            return Err("legacy classical peer sync rejected under protected hybrid PQ profile");
+        }
+
         if !msg.verify_integrity() {
             return Err("peer sync message failed integrity check");
         }
@@ -551,14 +841,10 @@ impl LocalSessionManager {
             }
         }
 
-        // Merge verification keys — same non-destructive rule.
-        for (key_id, key) in &msg.verification_keys {
-            if !self.cache.verification_keys.contains_key(key_id) {
-                self.cache
-                    .verification_keys
-                    .insert(key_id.clone(), key.clone());
-            }
-        }
+        // SECURITY (Phase 4A): A peer sync message NEVER confers authority to
+        // admit new verification keys into `self.cache.verification_keys`.
+        // Verification keys must be provisioned out-of-band or via governed
+        // TrustRegistry admission (`import_protected_peer_sync`).
 
         let _ = self.audit_queue.append(
             "peer_sync_applied",
@@ -566,6 +852,129 @@ impl LocalSessionManager {
             format!("{} new policies imported from peer", applied),
             0,
             now_epoch_secs(),
+        );
+
+        Ok(applied)
+    }
+
+    /// Import governed policies and/or credential updates from a
+    /// [`ProtectedPeerPolicySyncMessage`].
+    ///
+    /// Enforces strict separation between:
+    /// 1. Peer relay authentication (`msg.peer_signature`, requires `RelayPeerSync` or `DistributePolicy`).
+    /// 2. Policy distribution (`AuthorizedPolicyBundle.admin_signature`, requires independent `DistributePolicy`).
+    /// 3. Trust-root / credential admission (`GovernedCredentialAction.governance_signature`, requires
+    ///    independent `TrustRootAuthority` with `AdmitTrustRoot` / `ReplaceCredential`).
+    ///
+    /// A valid peer signature alone can NEVER introduce new verification keys or unauthorized policies.
+    pub fn import_protected_peer_sync(
+        &mut self,
+        msg: &ProtectedPeerPolicySyncMessage,
+        now: u64,
+    ) -> Result<usize, &'static str> {
+        if self.cache.security_profile != SecurityProfile::ProtectedHybridPq {
+            return Err("protected peer sync requires ProtectedHybridPq security profile");
+        }
+
+        if !msg.verify_integrity() {
+            return Err("protected peer sync failed integrity check");
+        }
+
+        if !msg.unapproved_verification_keys.is_empty() {
+            return Err("peer sync attempted unapproved verification key introduction");
+        }
+
+        let registry = self
+            .cache
+            .trust_registry
+            .as_mut()
+            .ok_or("missing trust registry in protected mode")?;
+
+        if msg.authorization_epoch != registry.current_epoch() {
+            return Err("cross-epoch protected peer sync rejected");
+        }
+
+        // 1. Authenticate the relaying peer using conjunctive Ed25519 + ML-DSA-65.
+        let peer_payload = msg.canonical_peer_payload();
+        registry
+            .verify_authorized_action(
+                &msg.peer_signature,
+                &peer_payload,
+                Permission::RelayPeerSync,
+                now,
+            )
+            .map_err(|_| "protected peer sync failed peer hybrid PQ authorization")?;
+
+        // 2. Apply any governed credential admissions / replacements ONLY if
+        //    independently authorized by a registered TrustRootAuthority.
+        for action in &msg.credential_actions {
+            match action {
+                GovernedCredentialAction::Admit {
+                    enrollment,
+                    governance_signature,
+                } => {
+                    registry
+                        .admit_credential(enrollment.clone(), governance_signature, now)
+                        .map_err(|_| "unauthorized credential enrollment in peer sync")?;
+                }
+                GovernedCredentialAction::Replace {
+                    old_key_id,
+                    new_enrollment,
+                    governance_signature,
+                } => {
+                    registry
+                        .replace_credential(
+                            old_key_id,
+                            new_enrollment.clone(),
+                            governance_signature,
+                            now,
+                        )
+                        .map_err(|_| "unauthorized credential replacement in peer sync")?;
+                }
+            }
+        }
+
+        // 3. Validate and reconcile each policy under independent PolicyAdministrator
+        //    (or TrustRootAuthority) authorization, rejecting stale or conflicting syncs.
+        let mut applied = 0usize;
+        for bundle in &msg.policies {
+            let admin_payload = bundle.canonical_payload();
+            registry
+                .verify_authorized_action(
+                    &bundle.admin_signature,
+                    &admin_payload,
+                    Permission::DistributePolicy,
+                    now,
+                )
+                .map_err(|_| "policy bundle lacks independent administrative authorization")?;
+
+            let digest_hex = egress_policy_canonical_digest_hex(&bundle.policy);
+            let updated = registry
+                .reconcile_policy_version(
+                    &bundle.policy.id,
+                    bundle.version,
+                    &digest_hex,
+                    bundle.authorization_epoch,
+                )
+                .map_err(|_| "stale or conflicting policy version rejected")?;
+
+            if updated {
+                self.cache
+                    .egress_policies
+                    .insert(bundle.policy.id.clone(), bundle.policy.clone());
+                applied += 1;
+            }
+        }
+
+        let _ = self.audit_queue.append(
+            "protected_peer_sync_applied",
+            &msg.sender_node_id,
+            format!(
+                "{} policy updates applied at epoch {}",
+                applied, msg.authorization_epoch
+            ),
+            0,
+            now,
         );
 
         Ok(applied)
@@ -706,6 +1115,213 @@ fn compute_sync_hash(
 
     hasher.update(snapshot_at.to_le_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// Independently authorized policy bundle signed by a `PolicyAdministrator` or `TrustRootAuthority`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorizedPolicyBundle {
+    pub policy: EgressPolicy,
+    pub version: u64,
+    pub authorization_epoch: u64,
+    pub admin_signature: HybridSignatureBundle,
+}
+
+impl AuthorizedPolicyBundle {
+    pub fn canonical_payload_for(
+        policy: &EgressPolicy,
+        version: u64,
+        authorization_epoch: u64,
+    ) -> Vec<u8> {
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-AUTHORIZED-POLICY-V1");
+        enc.push_str(&policy.id);
+        enc.push_bytes(&egress_policy_canonical_digest(policy));
+        enc.push_u64(version);
+        enc.push_u64(authorization_epoch);
+        enc.finish()
+    }
+
+    pub fn canonical_payload(&self) -> Vec<u8> {
+        Self::canonical_payload_for(&self.policy, self.version, self.authorization_epoch)
+    }
+
+    pub fn sign(
+        admin_key_id: impl Into<String>,
+        policy: EgressPolicy,
+        version: u64,
+        authorization_epoch: u64,
+        nonce: impl Into<String>,
+        expires_at: u64,
+        admin_key_pair: &HybridKeyPair,
+    ) -> Result<Self, HybridAuthError> {
+        let payload = Self::canonical_payload_for(&policy, version, authorization_epoch);
+        let admin_signature = admin_key_pair.sign_protected(
+            admin_key_id,
+            authorization_epoch,
+            nonce,
+            expires_at,
+            &payload,
+        )?;
+        Ok(Self {
+            policy,
+            version,
+            authorization_epoch,
+            admin_signature,
+        })
+    }
+}
+
+/// Explicit, governance-signed credential mutation carried inside a protected peer sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GovernedCredentialAction {
+    Admit {
+        enrollment: CredentialEnrollment,
+        governance_signature: HybridSignatureBundle,
+    },
+    Replace {
+        old_key_id: String,
+        new_enrollment: CredentialEnrollment,
+        governance_signature: HybridSignatureBundle,
+    },
+}
+
+/// Phase 4A protected peer policy synchronization message.
+///
+/// Separates peer transport authentication (`peer_signature`) from administrative
+/// policy authorization (`policies[].admin_signature`) and trust-root admission
+/// (`credential_actions[].governance_signature`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtectedPeerPolicySyncMessage {
+    pub sender_node_id: String,
+    pub authorization_epoch: u64,
+    pub policies: Vec<AuthorizedPolicyBundle>,
+    pub credential_actions: Vec<GovernedCredentialAction>,
+    /// Legacy-style raw verification keys; MUST always be empty in valid protected syncs.
+    pub unapproved_verification_keys: HashMap<String, Vec<u8>>,
+    pub snapshot_at: u64,
+    pub content_hash: [u8; 32],
+    pub peer_signature: HybridSignatureBundle,
+}
+
+/// Signing metadata for protected offline messages.
+#[derive(Debug, Clone)]
+pub struct ProtectedSigningParams<'a> {
+    pub key_id: &'a str,
+    pub authorization_epoch: u64,
+    pub nonce: &'a str,
+    pub expires_at: u64,
+    pub key_pair: &'a HybridKeyPair,
+}
+
+impl ProtectedPeerPolicySyncMessage {
+    pub fn build(
+        sender_node_id: impl Into<String>,
+        policies: Vec<AuthorizedPolicyBundle>,
+        credential_actions: Vec<GovernedCredentialAction>,
+        signer: ProtectedSigningParams<'_>,
+    ) -> Result<Self, HybridAuthError> {
+        let sender_node_id = sender_node_id.into();
+        let authorization_epoch = signer.authorization_epoch;
+        let snapshot_at = now_epoch_secs();
+        let unapproved_verification_keys = HashMap::new();
+        let content_hash = Self::compute_content_hash(
+            &sender_node_id,
+            authorization_epoch,
+            &policies,
+            &credential_actions,
+            &unapproved_verification_keys,
+            snapshot_at,
+        );
+        let peer_payload = Self::canonical_peer_payload_from_hash(
+            &sender_node_id,
+            authorization_epoch,
+            &content_hash,
+            snapshot_at,
+        );
+        let peer_signature = signer.key_pair.sign_protected(
+            signer.key_id,
+            authorization_epoch,
+            signer.nonce,
+            signer.expires_at,
+            &peer_payload,
+        )?;
+        Ok(Self {
+            sender_node_id,
+            authorization_epoch,
+            policies,
+            credential_actions,
+            unapproved_verification_keys,
+            snapshot_at,
+            content_hash,
+            peer_signature,
+        })
+    }
+
+    pub fn canonical_peer_payload(&self) -> Vec<u8> {
+        Self::canonical_peer_payload_from_hash(
+            &self.sender_node_id,
+            self.authorization_epoch,
+            &self.content_hash,
+            self.snapshot_at,
+        )
+    }
+
+    fn canonical_peer_payload_from_hash(
+        sender_node_id: &str,
+        authorization_epoch: u64,
+        content_hash: &[u8; 32],
+        snapshot_at: u64,
+    ) -> Vec<u8> {
+        let mut enc = CanonicalEncoder::new(DOMAIN_HYBRID_PEER_SYNC_V1);
+        enc.push_str(sender_node_id);
+        enc.push_u64(authorization_epoch);
+        enc.push_bytes(content_hash);
+        enc.push_u64(snapshot_at);
+        enc.finish()
+    }
+
+    fn compute_content_hash(
+        sender_node_id: &str,
+        authorization_epoch: u64,
+        policies: &[AuthorizedPolicyBundle],
+        credential_actions: &[GovernedCredentialAction],
+        unapproved_verification_keys: &HashMap<String, Vec<u8>>,
+        snapshot_at: u64,
+    ) -> [u8; 32] {
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-PROTECTED-SYNC-CONTENT-V1");
+        enc.push_str(sender_node_id);
+        enc.push_u64(authorization_epoch);
+        enc.push_u64(policies.len() as u64);
+        for p in policies {
+            enc.push_bytes(&p.canonical_payload());
+        }
+        enc.push_u64(credential_actions.len() as u64);
+        for action in credential_actions {
+            let serialized =
+                serde_json::to_vec(action).expect("credential action serialization must succeed");
+            enc.push_bytes(&serialized);
+        }
+        enc.push_u64(unapproved_verification_keys.len() as u64);
+        let mut keys: Vec<(&String, &Vec<u8>)> = unapproved_verification_keys.iter().collect();
+        keys.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in keys {
+            enc.push_str(k);
+            enc.push_bytes(v);
+        }
+        enc.push_u64(snapshot_at);
+        enc.sha3_256()
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        let expected = Self::compute_content_hash(
+            &self.sender_node_id,
+            self.authorization_epoch,
+            &self.policies,
+            &self.credential_actions,
+            &self.unapproved_verification_keys,
+            self.snapshot_at,
+        );
+        self.content_hash == expected
+    }
 }
 
 fn now_epoch_secs() -> u64 {

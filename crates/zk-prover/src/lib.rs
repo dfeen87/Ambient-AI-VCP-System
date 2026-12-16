@@ -3,9 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod context_bound;
 pub mod prover;
 pub mod verifier;
 
+pub use context_bound::*;
 pub use prover::*;
 pub use verifier::*;
 

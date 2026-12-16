@@ -1250,3 +1250,156 @@ async fn test_heartbeat_triggers_pending_task_assignment() {
         .await
         .expect("cleanup tables after integration test");
 }
+
+/// Database-backed Phase 4A test for context-bound task result & proof verification.
+#[tokio::test]
+async fn test_phase4a_db_submit_task_result_enforces_context_bound_proof() {
+    use api_server::state::build_api_task_context;
+    use base64::Engine;
+    use zk_prover::{ContextBoundProofProver, CONTEXT_BOUND_CIRCUIT_ID};
+
+    let db_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            println!("Skipping test_phase4a_db_submit_task_result_enforces_context_bound_proof — no TEST_DATABASE_URL set");
+            return;
+        }
+    };
+
+    let pool = PgPool::connect(&db_url)
+        .await
+        .expect("connect to postgres for integration test");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrations should apply successfully for integration test");
+
+    sqlx::query("TRUNCATE TABLE task_assignments, tasks, nodes, users CASCADE")
+        .execute(&pool)
+        .await
+        .expect("cleanup tables before integration test");
+
+    let state = AppState::new(Some(pool.clone()));
+    let owner_id = Uuid::new_v4();
+    let creator_id = Uuid::new_v4();
+
+    let node_id = format!("node-p4a-{}", Uuid::new_v4());
+    state
+        .register_node(
+            NodeRegistration {
+                node_id: node_id.clone(),
+                region: "us-west".to_string(),
+                node_type: "compute".to_string(),
+                capabilities: NodeCapabilities {
+                    bandwidth_mbps: 500.0,
+                    cpu_cores: 8,
+                    memory_gb: 16.0,
+                    gpu_available: false,
+                },
+                observability_port: None,
+            },
+            owner_id,
+        )
+        .await
+        .expect("node registration should succeed");
+
+    let task_inputs = serde_json::json!({"workload": "phase4a-check", "x": 7});
+    let submitted_task = state
+        .submit_task(
+            TaskSubmission {
+                task_type: "computation".to_string(),
+                wasm_module: None,
+                inputs: task_inputs.clone(),
+                requirements: TaskRequirements {
+                    min_nodes: 1,
+                    max_execution_time_sec: 300,
+                    require_gpu: false,
+                    require_proof: true,
+                },
+            },
+            creator_id,
+        )
+        .await
+        .expect("task submission should succeed");
+
+    let task_uuid = Uuid::parse_str(&submitted_task.task_id).unwrap();
+    let result_json = serde_json::json!({"output": 49});
+    let ctx = build_api_task_context(
+        task_uuid,
+        "computation",
+        None,
+        &task_inputs,
+        true,
+        1,
+        CONTEXT_BOUND_CIRCUIT_ID,
+    );
+    let commitment = ctx.commit_with_json_result(&result_json);
+    let prover = ContextBoundProofProver::default();
+    let proof = prover.generate_proof(&commitment, 15, 250, 77).unwrap();
+
+    // 1. Missing required proof must fail
+    let missing_proof_res = state
+        .submit_task_result(
+            task_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: result_json.clone(),
+                execution_time_ms: Some(15),
+                proof_data: None,
+                public_inputs: None,
+                circuit_id: None,
+            },
+            owner_id,
+        )
+        .await;
+    assert!(missing_proof_res.is_err());
+
+    // 2. Modified result with unchanged proof must fail
+    let tampered_res = state
+        .submit_task_result(
+            task_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: serde_json::json!({"output": 999}),
+                execution_time_ms: Some(15),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.public_inputs),
+                ),
+                circuit_id: Some(CONTEXT_BOUND_CIRCUIT_ID.to_string()),
+            },
+            owner_id,
+        )
+        .await;
+    assert!(tampered_res.is_err());
+
+    // 3. Legitimate context-bound proof succeeds
+    let ok_res = state
+        .submit_task_result(
+            task_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: result_json,
+                execution_time_ms: Some(15),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.public_inputs),
+                ),
+                circuit_id: Some(CONTEXT_BOUND_CIRCUIT_ID.to_string()),
+            },
+            owner_id,
+        )
+        .await
+        .expect("legitimate context-bound proof should succeed");
+    assert_eq!(ok_res["proof_verified"], true);
+
+    sqlx::query("TRUNCATE TABLE task_assignments, tasks, nodes, users CASCADE")
+        .execute(&pool)
+        .await
+        .expect("cleanup tables after integration test");
+}

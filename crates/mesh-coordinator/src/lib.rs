@@ -5,8 +5,16 @@ use ambient_node::AmbientNode;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use trust_governance::{
+    sha3_256_bytes, CanonicalEncoder, CanonicalTaskCommitment, CanonicalTaskContext,
+    ExecutionIntegrityClaim, HybridSignatureBundle, Permission, TrustRegistry,
+    DOMAIN_TASK_AUTHORIZATION_V1,
+};
 use wasm_engine::WasmCall;
-use zk_prover::{ZKProof, ZKVerifier};
+use zk_prover::{
+    ContextBoundProofVerifier, ZKProof, ZKVerifier, CONTEXT_BOUND_CIRCUIT_ID,
+    GROTH16_BN254_PROOF_SYSTEM,
+};
 
 pub mod assignment;
 pub mod peer_routing;
@@ -72,6 +80,8 @@ pub struct MeshCoordinator {
     nodes: HashMap<String, AmbientNode>,
     strategy: TaskAssignmentStrategy,
     verifier: ZKVerifier,
+    context_verifier: ContextBoundProofVerifier,
+    authorized_tasks: HashMap<String, CanonicalTaskContext>,
     peer_router: PeerRouter,
 }
 
@@ -82,8 +92,124 @@ impl MeshCoordinator {
             nodes: HashMap::new(),
             strategy,
             verifier: ZKVerifier::default(),
+            context_verifier: ContextBoundProofVerifier::default(),
+            authorized_tasks: HashMap::new(),
             peer_router: PeerRouter::new(),
         }
+    }
+
+    /// Replace the pinned context-bound verification key (for non-default ceremony setups).
+    pub fn with_context_verifier(mut self, verifier: ContextBoundProofVerifier) -> Self {
+        self.context_verifier = verifier;
+        self
+    }
+
+    /// Compute the canonical authorization payload signed by a [`trust_governance::AuthorityRole::TaskCoordinator`]
+    /// to authorize a protected task in a given epoch.
+    pub fn canonical_task_authorization_payload(
+        task: &Task,
+        execution_policy: &str,
+        authorization_epoch: u64,
+    ) -> Vec<u8> {
+        let workload_digest = sha3_256_bytes(task.wasm_call.module_path.as_bytes());
+        let input_digest = sha3_256_bytes(&task.wasm_call.inputs);
+        let mut enc = CanonicalEncoder::new(DOMAIN_TASK_AUTHORIZATION_V1);
+        enc.push_str(&task.id);
+        enc.push_bytes(&workload_digest);
+        enc.push_bytes(&input_digest);
+        enc.push_str(&task.wasm_call.function_name);
+        enc.push_str(execution_policy);
+        enc.push_u64(authorization_epoch);
+        enc.push_str(GROTH16_BN254_PROOF_SYSTEM);
+        enc.push_str(CONTEXT_BOUND_CIRCUIT_ID);
+        enc.finish()
+    }
+
+    /// Authorize and register a protected task's canonical context after verifying
+    /// hybrid Ed25519 + ML-DSA-65 authorization against the [`TrustRegistry`].
+    pub fn authorize_protected_task(
+        &mut self,
+        task: &Task,
+        execution_policy: impl Into<String>,
+        authorization_epoch: u64,
+        auth: &HybridSignatureBundle,
+        registry: &mut TrustRegistry,
+        now_epoch_secs: u64,
+    ) -> Result<CanonicalTaskContext> {
+        let execution_policy = execution_policy.into();
+        if authorization_epoch != registry.current_epoch() {
+            return Err(anyhow!(
+                "task authorization epoch {} does not match registry epoch {}",
+                authorization_epoch,
+                registry.current_epoch()
+            ));
+        }
+
+        let payload = Self::canonical_task_authorization_payload(
+            task,
+            &execution_policy,
+            authorization_epoch,
+        );
+        registry.verify_authorized_action(
+            auth,
+            &payload,
+            Permission::AuthorizeTask,
+            now_epoch_secs,
+        )?;
+
+        let context = CanonicalTaskContext {
+            task_id: task.id.clone(),
+            workload_digest: sha3_256_bytes(task.wasm_call.module_path.as_bytes()),
+            input_digest: sha3_256_bytes(&task.wasm_call.inputs),
+            execution_policy,
+            authorization_epoch,
+            proof_system: GROTH16_BN254_PROOF_SYSTEM.to_string(),
+            circuit_id: CONTEXT_BOUND_CIRCUIT_ID.to_string(),
+        };
+        self.authorized_tasks
+            .insert(task.id.clone(), context.clone());
+        Ok(context)
+    }
+
+    /// Retrieve an already-authorized task context by task ID.
+    pub fn authorized_task_context(&self, task_id: &str) -> Option<&CanonicalTaskContext> {
+        self.authorized_tasks.get(task_id)
+    }
+
+    /// Verify a protected task execution result against the independently established
+    /// [`CanonicalTaskContext`] stored on the coordinator (NEVER trusting submitter-supplied
+    /// public inputs).
+    pub fn verify_protected_result(
+        &self,
+        result: &TaskResult,
+        proof: Option<&ZKProof>,
+        expected_epoch: u64,
+        claim: ExecutionIntegrityClaim,
+    ) -> Result<CanonicalTaskCommitment> {
+        let proof = proof.ok_or_else(|| anyhow!("missing required ZK proof"))?;
+
+        if let Some(raw_proof) = &result.proof {
+            if raw_proof != &proof.proof_data {
+                return Err(anyhow!("embedded result proof bytes do not match ZKProof"));
+            }
+        }
+
+        let context = self.authorized_tasks.get(&result.task_id).ok_or_else(|| {
+            anyhow!(
+                "no authorized task context for task_id '{}'",
+                result.task_id
+            )
+        })?;
+
+        let commitment = self.context_verifier.verify_against_context(
+            context,
+            &result.output,
+            proof,
+            claim,
+            expected_epoch,
+        )?;
+
+        Ok(commitment)
     }
 
     /// Register a new node in the mesh

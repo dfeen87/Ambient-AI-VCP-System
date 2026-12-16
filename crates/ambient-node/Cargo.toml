@@ -22,6 +22,7 @@ sha3.workspace = true
 
 # AILEE Trust Layer - external dependency
 ailee-trust-layer = { path = "../ailee-trust-layer" }
+trust-governance = { path = "../trust-governance" }
 
 # Node-specific dependencies
 uuid = { version = "1.6", features = ["v4", "serde"] }

@@ -16,5 +16,6 @@ tracing.workspace = true
 
 # Local dependencies
 ambient-node = { path = "../ambient-node" }
+trust-governance = { path = "../trust-governance" }
 wasm-engine = { path = "../wasm-engine" }
 zk-prover = { path = "../zk-prover" }

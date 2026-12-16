@@ -381,12 +381,30 @@ impl AppState {
             return Ok(());
         };
 
-        let task_status = match self.get_task_status(task_id).await? {
-            Some(s) => s,
-            None => return Ok(()),
+        let task_row = sqlx::query(
+            r#"
+            SELECT status, require_proof
+            FROM tasks
+            WHERE task_id = $1
+            "#,
+        )
+        .bind(task_id)
+        .fetch_optional(db)
+        .await?;
+
+        let Some(task_row) = task_row else {
+            return Ok(());
         };
 
+        let task_status: String = task_row.get("status");
+        let require_proof: bool = task_row.get("require_proof");
+
         if task_status != "running" {
+            return Ok(());
+        }
+
+        // Security (Phase 4A): Never bypass missing required proofs via timeout synthetic completion.
+        if require_proof {
             return Ok(());
         }
 
@@ -1840,13 +1858,16 @@ impl AppState {
         Ok(())
     }
 
-    /// Verify a ZK proof using actual cryptographic verification
+    /// Verify a ZK proof against an independently retrieved task context.
+    ///
+    /// Never trusts caller-supplied `public_inputs` without matching them against
+    /// the expected public inputs derived from the authorized task in the database.
     pub async fn verify_proof(
         &self,
         request: ProofVerificationRequest,
     ) -> ApiResult<ProofVerificationResponse> {
         use std::time::Instant;
-        use zk_prover::{ZKProof, ZKVerifier};
+        use zk_prover::{derive_legacy_expected_public_inputs, ZKProof, ZKVerifier};
 
         // Validate the request
         request.validate()?;
@@ -1859,7 +1880,7 @@ impl AppState {
 
         // Create ZK proof object
         let circuit_id = request.circuit_id.unwrap_or_else(|| "default".to_string());
-        let proof = ZKProof::new(proof_data, public_inputs_data.clone(), circuit_id);
+        let proof = ZKProof::new(proof_data, public_inputs_data.clone(), circuit_id.clone());
 
         // Verify proof size constraints
         if proof.size() > 75_000 {
@@ -1873,14 +1894,118 @@ impl AppState {
             });
         }
 
-        // Initialize verifier with default verification key
-        // In production, you would load the appropriate verification key based on circuit_id
-        let verifier = ZKVerifier::default();
+        let Some(db) = &self.db else {
+            return Ok(ProofVerificationResponse {
+                valid: false,
+                task_id: request.task_id,
+                verified_at: chrono::Utc::now().to_rfc3339(),
+                verification_time_ms: start.elapsed().as_millis() as u64,
+                error_message: Some(
+                    "Cannot verify proof without an authorized task context store".to_string(),
+                ),
+            });
+        };
 
-        // Perform cryptographic verification off the async runtime worker.
-        let public_inputs_for_verify = public_inputs_data.clone();
-        let valid = tokio::task::spawn_blocking(move || {
-            verifier.verify_proof(&proof, &public_inputs_for_verify)
+        let Ok(task_uuid) = Uuid::parse_str(&request.task_id) else {
+            return Ok(ProofVerificationResponse {
+                valid: false,
+                task_id: request.task_id,
+                verified_at: chrono::Utc::now().to_rfc3339(),
+                verification_time_ms: start.elapsed().as_millis() as u64,
+                error_message: Some(
+                    "Authorized task context not found (invalid task UUID)".to_string(),
+                ),
+            });
+        };
+
+        let task_row = sqlx::query(
+            r#"
+            SELECT task_type, wasm_module, inputs, result, require_proof
+            FROM tasks
+            WHERE task_id = $1
+            "#,
+        )
+        .bind(task_uuid)
+        .fetch_optional(db)
+        .await?;
+
+        let Some(task_row) = task_row else {
+            return Ok(ProofVerificationResponse {
+                valid: false,
+                task_id: request.task_id,
+                verified_at: chrono::Utc::now().to_rfc3339(),
+                verification_time_ms: start.elapsed().as_millis() as u64,
+                error_message: Some("Authorized task context not found".to_string()),
+            });
+        };
+
+        let task_type: String = task_row.get("task_type");
+        let wasm_module: Option<String> = task_row.get("wasm_module");
+        let inputs: serde_json::Value = task_row.get("inputs");
+        let stored_result: Option<serde_json::Value> = task_row.get("result");
+        let require_proof: bool = task_row.get("require_proof");
+
+        // Perform cryptographic verification off the async runtime worker using
+        // independently derived public inputs (not caller-supplied bytes).
+        let (valid, err_msg) = tokio::task::spawn_blocking(move || {
+            if circuit_id == zk_prover::CONTEXT_BOUND_CIRCUIT_ID {
+                let Some(result_json) = stored_result else {
+                    return (
+                        false,
+                        Some(
+                            "Task has no committed result for context-bound verification"
+                                .to_string(),
+                        ),
+                    );
+                };
+                let ctx = build_api_task_context(
+                    task_uuid,
+                    &task_type,
+                    wasm_module.as_deref(),
+                    &inputs,
+                    require_proof,
+                    1,
+                    &circuit_id,
+                );
+                let result_bytes = trust_governance::canonical_json_bytes(&result_json);
+                let verifier = zk_prover::ContextBoundProofVerifier::default();
+                match verifier.verify_against_context(
+                    &ctx,
+                    &result_bytes,
+                    &proof,
+                    trust_governance::ExecutionIntegrityClaim::ContextCommittedProof,
+                    1,
+                ) {
+                    Ok(_) => (true, None),
+                    Err(e) => (false, Some(e.to_string())),
+                }
+            } else {
+                let expected_public_inputs = derive_legacy_expected_public_inputs(
+                    wasm_module.as_deref().unwrap_or(&task_type),
+                    &trust_governance::canonical_json_bytes(&inputs),
+                );
+                if public_inputs_data != expected_public_inputs {
+                    return (
+                        false,
+                        Some(
+                            "Supplied public inputs do not match authorized task context"
+                                .to_string(),
+                        ),
+                    );
+                }
+                let verifier = ZKVerifier::default();
+                let ok = verifier.verify_proof(&proof, &expected_public_inputs);
+                (
+                    ok,
+                    if !ok {
+                        Some(
+                            "Proof verification failed: invalid proof or public inputs".to_string(),
+                        )
+                    } else {
+                        None
+                    },
+                )
+            }
         })
         .await
         .map_err(|_| crate::error::ApiError::internal_error("Proof verification task failed"))?;
@@ -1892,11 +2017,7 @@ impl AppState {
             task_id: request.task_id,
             verified_at: chrono::Utc::now().to_rfc3339(),
             verification_time_ms,
-            error_message: if !valid {
-                Some("Proof verification failed: invalid proof or public inputs".to_string())
-            } else {
-                None
-            },
+            error_message: err_msg,
         })
     }
 
@@ -2618,10 +2739,10 @@ impl AppState {
             ));
         }
 
-        // Fetch task metadata.
+        // Fetch task metadata including authorized workload and inputs.
         let task_row = sqlx::query(
             r#"
-            SELECT task_type, status, require_proof
+            SELECT task_type, status, require_proof, wasm_module, inputs
             FROM tasks
             WHERE task_id = $1
             "#,
@@ -2637,6 +2758,8 @@ impl AppState {
         let task_type: String = task_row.get("task_type");
         let task_status: String = task_row.get("status");
         let require_proof: bool = task_row.get("require_proof");
+        let wasm_module: Option<String> = task_row.get("wasm_module");
+        let task_inputs: serde_json::Value = task_row.get("inputs");
 
         // connect_only tasks complete via session lifecycle, not node results.
         if task_type == "connect_only" {
@@ -2679,7 +2802,8 @@ impl AppState {
             ));
         }
 
-        // Verify ZK proof when provided.
+        // Verify ZK proof when provided, deriving expected public inputs independently
+        // from the stored authorized task rather than trusting caller-supplied inputs.
         let proof_verified = if let Some(ref proof_data_b64) = submission.proof_data {
             let proof_bytes =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, proof_data_b64)
@@ -2699,21 +2823,26 @@ impl AppState {
                 .circuit_id
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
-            let proof =
-                zk_prover::ZKProof::new(proof_bytes, public_inputs_bytes.clone(), circuit_id);
+            let submission_ctx = TaskProofVerificationInput {
+                task_id,
+                task_type: task_type.clone(),
+                wasm_module: wasm_module.clone(),
+                task_inputs: task_inputs.clone(),
+                require_proof,
+                submitted_result: submission.result.clone(),
+                proof_bytes,
+                supplied_public_inputs: public_inputs_bytes,
+                circuit_id,
+                authorization_epoch: 1,
+                claim: trust_governance::ExecutionIntegrityClaim::ContextCommittedProof,
+            };
 
-            let valid = tokio::task::spawn_blocking(move || {
-                let verifier = zk_prover::ZKVerifier::default();
-                verifier.verify_proof(&proof, &public_inputs_bytes)
+            tokio::task::spawn_blocking(move || {
+                verify_task_result_proof_against_context(&submission_ctx)
             })
             .await
-            .map_err(|_| ApiError::internal_error("Proof verification task failed"))?;
+            .map_err(|_| ApiError::internal_error("Proof verification task failed"))??;
 
-            if !valid {
-                return Err(ApiError::bad_request(
-                    "Proof verification failed: invalid proof or public inputs",
-                ));
-            }
             true
         } else {
             false
@@ -3787,6 +3916,107 @@ fn map_connect_session_row(row: sqlx::postgres::PgRow) -> ConnectSessionInfo {
         ended_at: row
             .get::<Option<chrono::DateTime<chrono::Utc>>, _>("ended_at")
             .map(|v| v.to_rfc3339()),
+    }
+}
+
+/// Build an authoritative [`trust_governance::CanonicalTaskContext`] from persisted task fields.
+pub fn build_api_task_context(
+    task_id: Uuid,
+    task_type: &str,
+    wasm_module: Option<&str>,
+    inputs: &serde_json::Value,
+    require_proof: bool,
+    authorization_epoch: u64,
+    circuit_id: &str,
+) -> trust_governance::CanonicalTaskContext {
+    let workload_source = wasm_module.unwrap_or(task_type).as_bytes();
+    let input_bytes = trust_governance::canonical_json_bytes(inputs);
+    trust_governance::CanonicalTaskContext {
+        task_id: task_id.to_string(),
+        workload_digest: trust_governance::sha3_256_bytes(workload_source),
+        input_digest: trust_governance::sha3_256_bytes(&input_bytes),
+        execution_policy: format!("task_type={task_type};require_proof={require_proof}"),
+        authorization_epoch,
+        proof_system: zk_prover::GROTH16_BN254_PROOF_SYSTEM.to_string(),
+        circuit_id: circuit_id.to_string(),
+    }
+}
+
+/// Inputs for verifying a submitted task result and ZK proof against independently
+/// established task context.
+pub struct TaskProofVerificationInput {
+    pub task_id: Uuid,
+    pub task_type: String,
+    pub wasm_module: Option<String>,
+    pub task_inputs: serde_json::Value,
+    pub require_proof: bool,
+    pub submitted_result: serde_json::Value,
+    pub proof_bytes: Vec<u8>,
+    pub supplied_public_inputs: Vec<u8>,
+    pub circuit_id: String,
+    pub authorization_epoch: u64,
+    pub claim: trust_governance::ExecutionIntegrityClaim,
+}
+
+/// Verify a submitted task result proof against the independently derived task context,
+/// never trusting caller-supplied `public_inputs` alone.
+pub fn verify_task_result_proof_against_context(
+    input: &TaskProofVerificationInput,
+) -> ApiResult<()> {
+    zk_prover::ContextBoundProofVerifier::validate_supported_claim(input.claim)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if input.circuit_id == zk_prover::CONTEXT_BOUND_CIRCUIT_ID {
+        let context = build_api_task_context(
+            input.task_id,
+            &input.task_type,
+            input.wasm_module.as_deref(),
+            &input.task_inputs,
+            input.require_proof,
+            input.authorization_epoch,
+            &input.circuit_id,
+        );
+        let result_bytes = trust_governance::canonical_json_bytes(&input.submitted_result);
+        let proof = zk_prover::ZKProof::new(
+            input.proof_bytes.clone(),
+            input.supplied_public_inputs.clone(),
+            input.circuit_id.clone(),
+        );
+        let verifier = zk_prover::ContextBoundProofVerifier::default();
+        verifier
+            .verify_against_context(
+                &context,
+                &result_bytes,
+                &proof,
+                input.claim,
+                input.authorization_epoch,
+            )
+            .map_err(|e| {
+                ApiError::bad_request(format!("Context-bound proof verification failed: {e}"))
+            })?;
+        Ok(())
+    } else {
+        let expected_public_inputs = zk_prover::derive_legacy_expected_public_inputs(
+            input.wasm_module.as_deref().unwrap_or(&input.task_type),
+            &trust_governance::canonical_json_bytes(&input.task_inputs),
+        );
+        if input.supplied_public_inputs != expected_public_inputs {
+            return Err(ApiError::bad_request(
+                "Supplied public inputs do not match authorized task context",
+            ));
+        }
+        let proof = zk_prover::ZKProof::new(
+            input.proof_bytes.clone(),
+            expected_public_inputs.clone(),
+            input.circuit_id.clone(),
+        );
+        let verifier = zk_prover::ZKVerifier::default();
+        if !verifier.verify_proof(&proof, &expected_public_inputs) {
+            return Err(ApiError::bad_request(
+                "Proof verification failed: invalid proof or public inputs",
+            ));
+        }
+        Ok(())
     }
 }
 
