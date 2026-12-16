@@ -17,23 +17,31 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Setup Rust toolchain (from rust-toolchain.toml)
-      if: inputs.toolchain == ''
-      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-      with:
-        components: rustfmt, clippy
-
-    - name: Setup Rust toolchain override
-      if: inputs.toolchain != ''
-      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-      with:
-        toolchain: ${{ inputs.toolchain }}
-        components: rustfmt, clippy
-
-    - name: Export RUSTUP_TOOLCHAIN override
-      if: inputs.toolchain != ''
+    - name: Resolve requested Rust toolchain
+      id: rust
       shell: bash
-      run: echo "RUSTUP_TOOLCHAIN=${{ inputs.toolchain }}" >> "${GITHUB_ENV}"
+      env:
+        TOOLCHAIN_OVERRIDE: ${{ inputs.toolchain }}
+      run: |
+        set -euo pipefail
+        channel="${TOOLCHAIN_OVERRIDE}"
+        if [ -z "${channel}" ]; then
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+        fi
+        test -n "${channel}"
+        echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
+
+    - name: Install resolved Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ steps.rust.outputs.channel }}
+        components: rustfmt, clippy
+
+    - name: Export resolved Rust toolchain
+      shell: bash
+      env:
+        RESOLVED_TOOLCHAIN: ${{ steps.rust.outputs.channel }}
+      run: echo "RUSTUP_TOOLCHAIN=${RESOLVED_TOOLCHAIN}" >> "${GITHUB_ENV}"
 
     - name: Cache Cargo registry
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

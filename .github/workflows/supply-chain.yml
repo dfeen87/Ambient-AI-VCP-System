@@ -17,10 +17,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Security advisory scan (cargo-audit)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+      - uses: ./.github/actions/setup-rust-wasmedge
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          install_wasmedge: "false"
+          cache_prefix: "supply-chain"
+
+      - name: Install pinned cargo-audit with its published lockfile
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Security advisory scan (cargo-audit)
+        run: cargo audit --file Cargo.lock
 
       - name: License, ban, and source policy enforcement (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
