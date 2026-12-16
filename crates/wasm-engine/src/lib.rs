@@ -378,7 +378,9 @@ mod tests {
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn with_allowed_roots<T>(roots: &str, test: impl FnOnce() -> T) -> T {
@@ -424,6 +426,7 @@ mod tests {
         });
     }
 
+    #[cfg(not(feature = "wasm-runtime"))]
     #[test]
     fn test_wasm_runtime_disabled_path_returns_runtime_error_for_existing_module() {
         with_allowed_roots(".", || {

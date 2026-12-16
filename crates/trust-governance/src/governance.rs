@@ -168,6 +168,7 @@ pub struct CredentialRecord {
 /// cryptographic trust-root dependencies: `entity -> depends_on -> dependency`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyGraph {
+    #[serde(default)]
     edges: HashMap<String, BTreeSet<String>>,
 }
 
