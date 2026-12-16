@@ -134,6 +134,12 @@ impl AppState {
         }
     }
 
+    /// Format a `time::OffsetDateTime` in RFC-3339 UTC for JSON API responses.
+    pub fn format_rfc3339(dt: time::OffsetDateTime) -> String {
+        dt.format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| dt.unix_timestamp().to_string())
+    }
+
     /// Parse `AMBIENT_PROTECTED_MODE` environment flag (`"true"`, `"1"`, `"yes"`).
     pub fn protected_mode_from_env() -> bool {
         std::env::var("AMBIENT_PROTECTED_MODE")
@@ -143,6 +149,54 @@ impl AppState {
                 matches!(s.as_str(), "1" | "true" | "yes")
             })
             .unwrap_or(false)
+    }
+
+    /// Resolve effective protected mode with explicit deployment-profile validation.
+    ///
+    /// Production-oriented configurations (`ENVIRONMENT=production|prod` or
+    /// `AMBIENT_DEPLOYMENT_PROFILE=production|protected`) MUST fail closed if
+    /// `AMBIENT_PROTECTED_MODE` is unset or explicitly disabled (`false`/`0`/`no`),
+    /// preventing accidental legacy fallback in production deployments.
+    pub fn resolve_protected_mode_from_env() -> ApiResult<bool> {
+        let env_val = std::env::var("ENVIRONMENT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let profile_val = std::env::var("AMBIENT_DEPLOYMENT_PROFILE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let raw_protected = std::env::var("AMBIENT_PROTECTED_MODE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+
+        let parsed_protected = match raw_protected.as_deref() {
+            Some("1" | "true" | "yes") => Some(true),
+            Some("0" | "false" | "no") => Some(false),
+            Some(other) if !other.is_empty() => {
+                return Err(ApiError::bad_request(format!(
+                    "Invalid AMBIENT_PROTECTED_MODE value '{other}'; expected true/false"
+                )));
+            }
+            _ => None,
+        };
+
+        let requires_protected = matches!(env_val.as_str(), "production" | "prod")
+            || matches!(profile_val.as_str(), "production" | "protected");
+
+        if requires_protected {
+            match parsed_protected {
+                Some(true) => Ok(true),
+                Some(false) => Err(ApiError::service_unavailable(
+                    "Deployment profile violation: AMBIENT_PROTECTED_MODE=false is forbidden under production/protected deployment profile",
+                )),
+                None => Err(ApiError::service_unavailable(
+                    "Deployment profile violation: production/protected deployment requires explicit AMBIENT_PROTECTED_MODE=true (refusing legacy startup)",
+                )),
+            }
+        } else {
+            Ok(parsed_protected.unwrap_or(false))
+        }
     }
 
     /// Configure explicit protected deployment enforcement (forbids legacy fallback & missing governance state).
@@ -690,7 +744,7 @@ impl AppState {
         owner_id: Uuid,
     ) -> ApiResult<NodeInfo> {
         let db = self.require_db()?;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         // Insert node into database with owner_id
         sqlx::query(
@@ -734,8 +788,8 @@ impl AppState {
             health_score: 100.0,
             status: "online".to_string(),
             owner_id: owner_id.to_string(),
-            registered_at: now.to_rfc3339(),
-            last_seen: now.to_rfc3339(),
+            registered_at: format_rfc3339(now),
+            last_seen: format_rfc3339(now),
             observability_port: registration.observability_port,
         };
 
@@ -779,12 +833,10 @@ impl AppState {
                     },
                     health_score: row.get("health_score"),
                     status: row.get("status"),
-                    registered_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("registered_at")
-                        .to_rfc3339(),
-                    last_seen: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("last_seen")
-                        .to_rfc3339(),
+                    registered_at: format_rfc3339(
+                        row.get::<time::OffsetDateTime, _>("registered_at"),
+                    ),
+                    last_seen: format_rfc3339(row.get::<time::OffsetDateTime, _>("last_seen")),
                     observability_port: row
                         .get::<Option<i32>, _>("observability_port")
                         .map(|p| p as u16),
@@ -831,12 +883,8 @@ impl AppState {
                 },
                 health_score: row.get("health_score"),
                 status: row.get("status"),
-                registered_at: row
-                    .get::<chrono::DateTime<chrono::Utc>, _>("registered_at")
-                    .to_rfc3339(),
-                last_seen: row
-                    .get::<chrono::DateTime<chrono::Utc>, _>("last_seen")
-                    .to_rfc3339(),
+                registered_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("registered_at")),
+                last_seen: format_rfc3339(row.get::<time::OffsetDateTime, _>("last_seen")),
                 observability_port: row
                     .get::<Option<i32>, _>("observability_port")
                     .map(|p| p as u16),
@@ -853,7 +901,7 @@ impl AppState {
     pub async fn submit_task(&self, task: TaskSubmission, creator_id: Uuid) -> ApiResult<TaskInfo> {
         let db = self.require_db()?;
         let task_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let task_type = task.task_type.clone();
 
         let task_registry_entry = task_type_registry_entry(&task.task_type)
@@ -1043,8 +1091,8 @@ impl AppState {
             status,
             assigned_nodes,
             former_assigned_nodes: vec![], // empty: no disconnections have occurred at creation time
-            created_at: now.to_rfc3339(),
-            updated_at: now.to_rfc3339(),
+            created_at: format_rfc3339(now),
+            updated_at: format_rfc3339(now),
             result: None,
             proof_id: None,
         };
@@ -1084,8 +1132,18 @@ impl AppState {
             return Ok(());
         }
 
-        // Security (Phase 4A): Never bypass missing required proofs via timeout synthetic completion.
-        if require_proof {
+        // Security (Phase 4A/4C.1): Never bypass missing required proofs or protected
+        // WorkerExecutionReceipts via timeout synthetic completion.
+        if self.protected_mode || require_proof {
+            return Ok(());
+        }
+        let is_protected_context: Option<String> = sqlx::query_scalar(
+            "SELECT security_profile FROM authorized_task_contexts WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(db)
+        .await?;
+        if is_protected_context.as_deref() == Some("protected_hybrid_pq") {
             return Ok(());
         }
 
@@ -1573,8 +1631,8 @@ impl AppState {
         let protocol = request
             .tunnel_protocol
             .unwrap_or_else(|| "mtls".to_string());
-        let now = chrono::Utc::now();
-        let expires_at = now + chrono::Duration::seconds(duration_seconds);
+        let now = time::OffsetDateTime::now_utc();
+        let expires_at = now + time::Duration::seconds(duration_seconds);
         let session_token = crate::auth::generate_connect_session_token();
         let session_token_hash = crate::auth::hash_connect_session_token(&session_token);
 
@@ -1629,9 +1687,9 @@ impl AppState {
             bandwidth_limit_mbps,
             status: ConnectSessionStatus::Active,
             internet_active: true,
-            created_at: now.to_rfc3339(),
-            expires_at: expires_at.to_rfc3339(),
-            last_heartbeat_at: Some(now.to_rfc3339()),
+            created_at: format_rfc3339(now),
+            expires_at: format_rfc3339(expires_at),
+            last_heartbeat_at: Some(format_rfc3339(now)),
             ended_at: None,
         };
 
@@ -1663,7 +1721,7 @@ impl AppState {
         task_id: Uuid,
         session_id: &str,
         task_type: &str,
-        recorded_at: chrono::DateTime<chrono::Utc>,
+        recorded_at: time::OffsetDateTime,
     ) {
         let Ok(db) = self.require_db() else {
             return;
@@ -2241,9 +2299,9 @@ impl AppState {
             .into_iter()
             .filter_map(|row| {
                 let metadata: Option<serde_json::Value> = row.try_get("metadata").ok();
-                let recorded_at: chrono::DateTime<chrono::Utc> = row.try_get("recorded_at").ok()?;
+                let recorded_at: time::OffsetDateTime = row.try_get("recorded_at").ok()?;
                 metadata.map(|mut m| {
-                    m["cleared_at"] = serde_json::Value::String(recorded_at.to_rfc3339());
+                    m["cleared_at"] = serde_json::Value::String(format_rfc3339(recorded_at));
                     m
                 })
             })
@@ -2313,12 +2371,8 @@ impl AppState {
                     status: parse_task_status(&status_text),
                     assigned_nodes: row.get::<Vec<String>, _>("assigned_nodes"),
                     former_assigned_nodes: row.get::<Vec<String>, _>("former_assigned_nodes"),
-                    created_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("created_at")
-                        .to_rfc3339(),
-                    updated_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
-                        .to_rfc3339(),
+                    created_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("created_at")),
+                    updated_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("updated_at")),
                     result: row.try_get("result").ok(),
                     proof_id: row.try_get("proof_id").ok(),
                 })
@@ -2378,12 +2432,8 @@ impl AppState {
                     status: parse_task_status(&row.get::<String, _>("status")),
                     assigned_nodes: row.get::<Vec<String>, _>("assigned_nodes"),
                     former_assigned_nodes: row.get::<Vec<String>, _>("former_assigned_nodes"),
-                    created_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("created_at")
-                        .to_rfc3339(),
-                    updated_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
-                        .to_rfc3339(),
+                    created_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("created_at")),
+                    updated_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("updated_at")),
                     result: row.try_get("result").ok(),
                     proof_id: row.try_get("proof_id").ok(),
                 })
@@ -2573,7 +2623,7 @@ impl AppState {
             return Ok(ProofVerificationResponse {
                 valid: false,
                 task_id: request.task_id,
-                verified_at: chrono::Utc::now().to_rfc3339(),
+                verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                 verification_time_ms: start.elapsed().as_millis() as u64,
                 error_message: Some("Proof size exceeds maximum allowed size".to_string()),
             });
@@ -2583,7 +2633,7 @@ impl AppState {
             return Ok(ProofVerificationResponse {
                 valid: false,
                 task_id: request.task_id,
-                verified_at: chrono::Utc::now().to_rfc3339(),
+                verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                 verification_time_ms: start.elapsed().as_millis() as u64,
                 error_message: Some(
                     "Cannot verify proof without an authorized task context store".to_string(),
@@ -2595,7 +2645,7 @@ impl AppState {
             return Ok(ProofVerificationResponse {
                 valid: false,
                 task_id: request.task_id,
-                verified_at: chrono::Utc::now().to_rfc3339(),
+                verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                 verification_time_ms: start.elapsed().as_millis() as u64,
                 error_message: Some(
                     "Authorized task context not found (invalid task UUID)".to_string(),
@@ -2621,7 +2671,7 @@ impl AppState {
             return Ok(ProofVerificationResponse {
                 valid: false,
                 task_id: request.task_id,
-                verified_at: chrono::Utc::now().to_rfc3339(),
+                verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                 verification_time_ms: start.elapsed().as_millis() as u64,
                 error_message: Some("Authorized task context not found".to_string()),
             });
@@ -2648,7 +2698,7 @@ impl AppState {
                     return Ok(ProofVerificationResponse {
                         valid: false,
                         task_id: request.task_id,
-                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                         verification_time_ms: start.elapsed().as_millis() as u64,
                         error_message: Some(
                             "LegacyClassical proof verification forbidden in protected deployment mode"
@@ -2662,7 +2712,7 @@ impl AppState {
                 return Ok(ProofVerificationResponse {
                     valid: false,
                     task_id: request.task_id,
-                    verified_at: chrono::Utc::now().to_rfc3339(),
+                    verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                     verification_time_ms: start.elapsed().as_millis() as u64,
                     error_message: Some(format!("Unknown authorized security_profile '{other}'")),
                 });
@@ -2672,7 +2722,7 @@ impl AppState {
                     return Ok(ProofVerificationResponse {
                         valid: false,
                         task_id: request.task_id,
-                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                         verification_time_ms: start.elapsed().as_millis() as u64,
                         error_message: Some(
                             "Missing authorized_task_contexts metadata in protected deployment mode"
@@ -2694,7 +2744,7 @@ impl AppState {
                     return Ok(ProofVerificationResponse {
                         valid: false,
                         task_id: request.task_id,
-                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                         verification_time_ms: start.elapsed().as_millis() as u64,
                         error_message: Some(
                             "Missing authorization_epoch for protected task".to_string(),
@@ -2713,7 +2763,7 @@ impl AppState {
                 return Ok(ProofVerificationResponse {
                     valid: false,
                     task_id: request.task_id,
-                    verified_at: chrono::Utc::now().to_rfc3339(),
+                    verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                     verification_time_ms: start.elapsed().as_millis() as u64,
                     error_message: Some(format!(
                         "Submitter circuit '{req_cid}' rejected; authoritative circuit is '{auth_circuit_id}'"
@@ -2733,7 +2783,7 @@ impl AppState {
                         return Ok(ProofVerificationResponse {
                             valid: false,
                             task_id: request.task_id,
-                            verified_at: chrono::Utc::now().to_rfc3339(),
+                            verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
                             verification_time_ms: start.elapsed().as_millis() as u64,
                             error_message: Some(e.to_string()),
                         });
@@ -2821,7 +2871,7 @@ impl AppState {
         Ok(ProofVerificationResponse {
             valid,
             task_id: request.task_id,
-            verified_at: chrono::Utc::now().to_rfc3339(),
+            verified_at: format_rfc3339(time::OffsetDateTime::now_utc()),
             verification_time_ms,
             error_message: err_msg,
         })
@@ -2920,7 +2970,7 @@ impl AppState {
             return Ok(false);
         }
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
 
         // Start a transaction to ensure atomicity
         let mut tx = db.begin().await?;
@@ -3070,7 +3120,7 @@ impl AppState {
         let health_score: f64 = node_row.get("health_score");
         let status: String = node_row.get("status");
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let result = sqlx::query(
             r#"
             UPDATE nodes
@@ -3188,7 +3238,7 @@ impl AppState {
             return Ok(false);
         }
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let result = sqlx::query(
             r#"
             UPDATE nodes
@@ -3339,12 +3389,10 @@ impl AppState {
                     },
                     health_score: row.get("health_score"),
                     status: row.get("status"),
-                    registered_at: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("registered_at")
-                        .to_rfc3339(),
-                    last_seen: row
-                        .get::<chrono::DateTime<chrono::Utc>, _>("last_seen")
-                        .to_rfc3339(),
+                    registered_at: format_rfc3339(
+                        row.get::<time::OffsetDateTime, _>("registered_at"),
+                    ),
+                    last_seen: format_rfc3339(row.get::<time::OffsetDateTime, _>("last_seen")),
                     observability_port: row
                         .get::<Option<i32>, _>("observability_port")
                         .map(|p| p as u16),
@@ -3786,7 +3834,7 @@ impl AppState {
                 None
             };
 
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut tx = db.begin().await?;
 
         // Final transactional recheck under FOR UPDATE row lock (prevents concurrent race finalization).
@@ -4025,7 +4073,7 @@ impl AppState {
             "status": "completed",
             "node_id": submission.node_id,
             "proof_verified": proof_verified,
-            "completed_at": now.to_rfc3339(),
+            "completed_at": format_rfc3339(now),
         }))
     }
 
@@ -5017,19 +5065,21 @@ fn map_connect_session_row(row: sqlx::postgres::PgRow) -> ConnectSessionInfo {
         bandwidth_limit_mbps: row.get("bandwidth_limit_mbps"),
         status,
         internet_active,
-        created_at: row
-            .get::<chrono::DateTime<chrono::Utc>, _>("created_at")
-            .to_rfc3339(),
-        expires_at: row
-            .get::<chrono::DateTime<chrono::Utc>, _>("expires_at")
-            .to_rfc3339(),
-        last_heartbeat_at: row
-            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_heartbeat_at")
-            .map(|v| v.to_rfc3339()),
-        ended_at: row
-            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("ended_at")
-            .map(|v| v.to_rfc3339()),
+        created_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("created_at")),
+        expires_at: format_rfc3339(row.get::<time::OffsetDateTime, _>("expires_at")),
+        last_heartbeat_at: format_opt_rfc3339(
+            row.get::<Option<time::OffsetDateTime>, _>("last_heartbeat_at"),
+        ),
+        ended_at: format_opt_rfc3339(row.get::<Option<time::OffsetDateTime>, _>("ended_at")),
     }
+}
+
+pub fn format_rfc3339(dt: time::OffsetDateTime) -> String {
+    AppState::format_rfc3339(dt)
+}
+
+fn format_opt_rfc3339(dt: Option<time::OffsetDateTime>) -> Option<String> {
+    dt.map(format_rfc3339)
 }
 
 /// Build an authoritative [`trust_governance::CanonicalTaskContext`] from persisted task fields.
@@ -5574,5 +5624,66 @@ mod tests {
 
         let expired_status = parse_connect_session_status("expired");
         assert!(!matches!(expired_status, ConnectSessionStatus::Active));
+    }
+
+    #[test]
+    fn deployment_profile_prevents_accidental_legacy_startup_in_production() {
+        use std::sync::{Mutex, OnceLock};
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct EnvReset {
+            vars: Vec<(&'static str, Option<String>)>,
+        }
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                for (k, v) in &self.vars {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _reset = EnvReset {
+            vars: vec![
+                ("ENVIRONMENT", std::env::var("ENVIRONMENT").ok()),
+                (
+                    "AMBIENT_DEPLOYMENT_PROFILE",
+                    std::env::var("AMBIENT_DEPLOYMENT_PROFILE").ok(),
+                ),
+                (
+                    "AMBIENT_PROTECTED_MODE",
+                    std::env::var("AMBIENT_PROTECTED_MODE").ok(),
+                ),
+            ],
+        };
+
+        std::env::remove_var("ENVIRONMENT");
+        std::env::remove_var("AMBIENT_DEPLOYMENT_PROFILE");
+        std::env::remove_var("AMBIENT_PROTECTED_MODE");
+        assert!(!AppState::resolve_protected_mode_from_env().unwrap());
+
+        // Production without AMBIENT_PROTECTED_MODE=true MUST fail closed.
+        std::env::set_var("ENVIRONMENT", "production");
+        assert!(AppState::resolve_protected_mode_from_env().is_err());
+
+        // Production with AMBIENT_PROTECTED_MODE=false MUST fail closed.
+        std::env::set_var("AMBIENT_PROTECTED_MODE", "false");
+        assert!(AppState::resolve_protected_mode_from_env().is_err());
+
+        // Production with explicit AMBIENT_PROTECTED_MODE=true succeeds cleanly.
+        std::env::set_var("AMBIENT_PROTECTED_MODE", "true");
+        assert!(AppState::resolve_protected_mode_from_env().unwrap());
+
+        // AMBIENT_DEPLOYMENT_PROFILE=protected also forbids unset/false AMBIENT_PROTECTED_MODE.
+        std::env::remove_var("ENVIRONMENT");
+        std::env::set_var("AMBIENT_DEPLOYMENT_PROFILE", "protected");
+        std::env::remove_var("AMBIENT_PROTECTED_MODE");
+        assert!(AppState::resolve_protected_mode_from_env().is_err());
     }
 }

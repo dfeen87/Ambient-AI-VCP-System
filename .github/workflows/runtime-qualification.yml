@@ -89,9 +89,28 @@ jobs:
               echo ""
               echo "Container health check passed on attempt ${i}"
               sudo -u postgres psql -d ambient_vcp_docker -c "SELECT COUNT(*) AS container_applied_migrations FROM _sqlx_migrations;"
-              exit 0
+              docker rm -f ambient-vcp-smoke >/dev/null 2>&1 || true
+              break
+            fi
+            if [ "${i}" = "30" ]; then
+              echo "Container failed health check within 30s" >&2
+              exit 1
             fi
             sleep 1
           done
-          echo "Container failed health check within 30s" >&2
-          exit 1
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "false"
+          cache_prefix: "docker-prot-qual"
+
+      - name: Qualify protected deployment (AMBIENT_PROTECTED_MODE=true) and CLI gateway/proxy
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin ambient-vcp -p api-server --example protected_qual_harness
+          DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/ambient_vcp_docker" \
+          PGPASSWORD=postgres \
+          RUNNER_MODE=docker \
+          DOCKER_IMAGE="ambient-vcp-api:ci-qual" \
+          PORT=10000 \
+          ./scripts/ci/verify_protected_deployment.sh

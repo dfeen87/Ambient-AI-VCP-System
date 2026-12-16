@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "e914908b2fc7b1aa9452d99d6e370c28d7fe7524"
+  },
+  "path_in_vcs": "crates/wasmedge-sys"
+}

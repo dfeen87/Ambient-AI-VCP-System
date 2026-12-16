@@ -399,7 +399,7 @@ pub struct StructuredEgressPolicy {
 }
 
 impl StructuredEgressPolicy {
-    /// Default private/link-local/loopback SSRF deny list for external egress policies.
+    /// Default private/link-local/loopback/reserved/CGNAT SSRF deny list for external egress policies.
     pub fn default_ssrf_deny_cidrs() -> Vec<IpCidr> {
         [
             "127.0.0.0/8",
@@ -407,10 +407,15 @@ impl StructuredEgressPolicy {
             "172.16.0.0/12",
             "192.168.0.0/16",
             "169.254.0.0/16",
+            "100.64.0.0/10",
             "0.0.0.0/8",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
             "::1/128",
+            "::/96",
             "fc00::/7",
             "fe80::/10",
+            "ff00::/8",
         ]
         .into_iter()
         .map(|c| IpCidr::parse(c).expect("static CIDR must parse"))
@@ -484,6 +489,13 @@ impl StructuredEgressPolicy {
         }
         let mut safe_addrs = Vec::with_capacity(resolved.len());
         for &addr in resolved {
+            if addr.port() != endpoint.port {
+                return Err(PolicyEnforcementError::DeniedByCidr {
+                    destination: addr.to_string(),
+                    protocol: endpoint.protocol,
+                    port: addr.port(),
+                });
+            }
             if self.deny_cidrs.iter().any(|c| c.contains(addr.ip())) {
                 return Err(PolicyEnforcementError::DeniedByCidr {
                     destination: addr.to_string(),

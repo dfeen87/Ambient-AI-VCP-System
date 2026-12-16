@@ -7,8 +7,10 @@ all-features = false
 [advisories]
 version = 2
 ignore = [
-    # Documented temporary exception: `fxhash` / older indirect dependency advisories
-    # only if reported as unmaintained (none allowed silently; security vulns fail).
+    # `chrono` is no longer used by any workspace crate (migrated to `time`),
+    # but `serde_with@3.25.0` (under `ark-serialize@0.6.0`) retains an unactivated
+    # optional lockfile edge to `chrono@0.4.46` (`unmaintained`, non-vulnerability).
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

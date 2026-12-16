@@ -53,3 +53,9 @@ wasmedge-sdk = "0.13"
 
 # Testing
 proptest = "1.4"
+
+# Minimal auditable patch eliminating obsolete `wasmedge-sys/standalone`
+# HTTP downloader build-dependency (`reqwest@0.11.27`). Preserves Apache-2.0
+# upstream provenance (wasmedge-rust-sdk @ e914908b2fc7b1aa9452d99d6e370c28d7fe7524).
+[patch.crates-io]
+wasmedge-sys = { path = "vendor/wasmedge-sys" }

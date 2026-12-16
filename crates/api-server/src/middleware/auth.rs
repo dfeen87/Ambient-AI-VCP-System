@@ -78,14 +78,14 @@ pub async fn api_key_auth_middleware(
     .await?
     .ok_or_else(|| ApiError::unauthorized("Invalid API key"))?;
 
-    let revoked_at: Option<chrono::DateTime<chrono::Utc>> = row.get("revoked_at");
+    let revoked_at: Option<time::OffsetDateTime> = row.get("revoked_at");
     if revoked_at.is_some() {
         return Err(ApiError::unauthorized("API key has been revoked"));
     }
 
-    let expires_at: Option<chrono::DateTime<chrono::Utc>> = row.get("expires_at");
+    let expires_at: Option<time::OffsetDateTime> = row.get("expires_at");
     if let Some(exp) = expires_at {
-        if exp < chrono::Utc::now() {
+        if exp < time::OffsetDateTime::now_utc() {
             return Err(ApiError::unauthorized("API key has expired"));
         }
     }
@@ -94,8 +94,8 @@ pub async fn api_key_auth_middleware(
         sub: row.get::<uuid::Uuid, _>("user_id").to_string(),
         username: row.get("username"),
         role: row.get("role"),
-        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-        iat: chrono::Utc::now().timestamp(),
+        exp: (time::OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp(),
+        iat: time::OffsetDateTime::now_utc().unix_timestamp(),
     };
 
     let scopes: Vec<String> = row.try_get("scopes").unwrap_or_default();

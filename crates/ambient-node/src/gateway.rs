@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::offline::ProtectedSessionLease;
-use crate::policy_enforcement::{Protocol, StructuredEgressPolicy};
+use crate::policy_enforcement::{EndpointHost, Protocol, StructuredEgressPolicy};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +26,39 @@ use trust_governance::{
 const MAX_GATEWAY_HANDSHAKE_BYTES: u64 = 16 * 1024;
 const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
 const MAX_CONNECT_HEADER_COUNT: usize = 64;
+
+/// Deterministic host resolver abstraction for protected gateway/proxy outbound connections.
+#[async_trait::async_trait]
+pub trait OutboundResolver: Send + Sync + std::fmt::Debug {
+    async fn resolve(&self, socket_target: &str) -> std::io::Result<Vec<SocketAddr>>;
+}
+
+/// Deterministic TCP connector abstraction enforcing numeric `SocketAddr` connections only.
+#[async_trait::async_trait]
+pub trait OutboundConnector: Send + Sync + std::fmt::Debug {
+    async fn connect(&self, target: SocketAddr) -> std::io::Result<TcpStream>;
+}
+
+#[derive(Debug, Default)]
+struct TokioOutboundResolver;
+
+#[async_trait::async_trait]
+impl OutboundResolver for TokioOutboundResolver {
+    async fn resolve(&self, socket_target: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let iter = tokio::net::lookup_host(socket_target).await?;
+        Ok(iter.collect())
+    }
+}
+
+#[derive(Debug, Default)]
+struct TokioOutboundConnector;
+
+#[async_trait::async_trait]
+impl OutboundConnector for TokioOutboundConnector {
+    async fn connect(&self, target: SocketAddr) -> std::io::Result<TcpStream> {
+        TcpStream::connect(target).await
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GatewaySecurityMode {
@@ -83,6 +116,9 @@ struct ProtectedSessionStore {
     gateway_id: String,
     sessions: Arc<RwLock<HashMap<String, ProtectedGatewaySessionEntry>>>,
     trust_registry: Arc<RwLock<TrustRegistry>>,
+    resolver: Arc<dyn OutboundResolver>,
+    connector: Arc<dyn OutboundConnector>,
+    connect_timeout_override: Option<Duration>,
 }
 
 impl ProtectedSessionStore {
@@ -91,7 +127,22 @@ impl ProtectedSessionStore {
             gateway_id,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             trust_registry,
+            resolver: Arc::new(TokioOutboundResolver),
+            connector: Arc::new(TokioOutboundConnector),
+            connect_timeout_override: None,
         }
+    }
+
+    fn with_seams(
+        mut self,
+        resolver: Arc<dyn OutboundResolver>,
+        connector: Arc<dyn OutboundConnector>,
+        connect_timeout_override: Option<Duration>,
+    ) -> Self {
+        self.resolver = resolver;
+        self.connector = connector;
+        self.connect_timeout_override = connect_timeout_override;
+        self
     }
 
     async fn admit_session(
@@ -243,14 +294,17 @@ impl ProtectedSessionStore {
         Ok(terminated)
     }
 
-    async fn authorize_connection(
+    async fn authorize_and_connect(
         &self,
         session_id: &str,
         channel_token: &str,
         protocol: Protocol,
         destination: &str,
-    ) -> std::result::Result<(ProtectedGatewaySessionEntry, Vec<SocketAddr>, u64), ProtectedRejection>
-    {
+        connect_timeout: Duration,
+    ) -> std::result::Result<
+        (ProtectedGatewaySessionEntry, TcpStream, SocketAddr, u64),
+        ProtectedRejection,
+    > {
         let entry = {
             let map = self.sessions.read().await;
             map.get(session_id)
@@ -266,7 +320,7 @@ impl ProtectedSessionStore {
         }
 
         let now = now_unix_secs();
-        let remaining_ttl = validate_protected_entry_live(&entry, &self.trust_registry, now)
+        let _ = validate_protected_entry_live(&entry, &self.trust_registry, now)
             .await
             .map_err(|e| ProtectedRejection::Auth(e.to_string()))?;
 
@@ -284,15 +338,36 @@ impl ProtectedSessionStore {
                 ProtectedRejection::Policy(format!("structured policy denied destination: {e}"))
             })?;
 
-        let resolved_addrs: Vec<SocketAddr> = tokio::net::lookup_host(parsed.socket_target())
-            .await
-            .map_err(|e| {
-                ProtectedRejection::Upstream(format!(
-                    "DNS lookup failed for {}: {e}",
-                    parsed.socket_target()
-                ))
-            })?
-            .collect();
+        let timeout_bounded = self
+            .connect_timeout_override
+            .unwrap_or(connect_timeout)
+            .max(Duration::from_millis(5));
+        let resolved_addrs: Vec<SocketAddr> = match parsed.host {
+            EndpointHost::Ip(ip) => vec![SocketAddr::new(ip, parsed.port)],
+            EndpointHost::Domain(_) => {
+                match tokio::time::timeout(
+                    timeout_bounded,
+                    self.resolver.resolve(&parsed.socket_target()),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs,
+                    Ok(Err(e)) => {
+                        return Err(ProtectedRejection::Upstream(format!(
+                            "DNS lookup failed for {}: {e}",
+                            parsed.socket_target()
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(ProtectedRejection::Timeout(format!(
+                            "DNS resolution timed out for {}",
+                            parsed.socket_target()
+                        )));
+                    }
+                }
+            }
+        };
+
         let safe_addrs = entry
             .structured_policy
             .validate_resolved_addrs(&parsed, &resolved_addrs)
@@ -300,7 +375,51 @@ impl ProtectedSessionStore {
                 ProtectedRejection::Policy(format!("resolved address denied by policy: {e}"))
             })?;
 
-        Ok((entry, safe_addrs, remaining_ttl))
+        // Re-verify live session state, credential revocation, and lease expiry AFTER resolution
+        // and BEFORE every numeric SocketAddr outbound connection attempt.
+        let mut last_err: Option<(bool, String)> = None;
+        for target_addr in safe_addrs {
+            let live_entry = {
+                let map = self.sessions.read().await;
+                map.get(session_id).cloned().ok_or_else(|| {
+                    ProtectedRejection::Auth(
+                        "protected session revoked during resolution/connect".into(),
+                    )
+                })?
+            };
+            if !*live_entry.active_tx.borrow() {
+                return Err(ProtectedRejection::Auth(
+                    "protected session deactivated before outbound connect".into(),
+                ));
+            }
+            let remaining_ttl =
+                validate_protected_entry_live(&live_entry, &self.trust_registry, now_unix_secs())
+                    .await
+                    .map_err(|e| ProtectedRejection::Auth(e.to_string()))?;
+
+            match tokio::time::timeout(timeout_bounded, self.connector.connect(target_addr)).await {
+                Ok(Ok(stream)) => {
+                    return Ok((live_entry, stream, target_addr, remaining_ttl));
+                }
+                Ok(Err(e)) => {
+                    last_err = Some((
+                        false,
+                        format!("upstream connect to {target_addr} failed: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    last_err = Some((true, format!("upstream connect to {target_addr} timed out")));
+                }
+            }
+        }
+
+        match last_err {
+            Some((true, msg)) => Err(ProtectedRejection::Timeout(msg)),
+            Some((false, msg)) => Err(ProtectedRejection::Upstream(msg)),
+            None => Err(ProtectedRejection::Policy(
+                "no authorized socket addresses available".into(),
+            )),
+        }
     }
 }
 
@@ -309,6 +428,7 @@ enum ProtectedRejection {
     Auth(String),
     Policy(String),
     Upstream(String),
+    Timeout(String),
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +482,22 @@ impl DataPlaneGateway {
 
     pub fn security_mode(&self) -> GatewaySecurityMode {
         self.mode
+    }
+
+    /// Attach custom resolver/connector seams for deterministic protected enforcement verification.
+    pub fn with_network_seams(
+        mut self,
+        resolver: Arc<dyn OutboundResolver>,
+        connector: Arc<dyn OutboundConnector>,
+        connect_timeout_override: Option<Duration>,
+    ) -> Self {
+        let store = self
+            .protected_store
+            .take()
+            .expect("with_network_seams requires ProtectedHybridPq gateway mode");
+        self.protected_store =
+            Some(store.with_seams(resolver, connector, connect_timeout_override));
+        self
     }
 
     pub async fn from_sessions_file(
@@ -579,28 +715,21 @@ impl DataPlaneGateway {
             .as_ref()
             .context("missing protected store")?;
         let idle_timeout = Duration::from_secs(self.config.idle_timeout_seconds);
-        let (entry, safe_addrs, remaining_ttl) = store
-            .authorize_connection(
+        let (entry, upstream, target_addr, remaining_ttl) = store
+            .authorize_and_connect(
                 &handshake.session_id,
                 &handshake.session_token,
                 Protocol::Tcp,
                 &handshake.destination,
+                Duration::from_secs(self.config.connect_timeout_seconds),
             )
             .await
             .map_err(|err| match err {
                 ProtectedRejection::Auth(msg)
                 | ProtectedRejection::Policy(msg)
-                | ProtectedRejection::Upstream(msg) => anyhow::anyhow!("{msg}"),
+                | ProtectedRejection::Upstream(msg)
+                | ProtectedRejection::Timeout(msg) => anyhow::anyhow!("{msg}"),
             })?;
-        let target_addr = safe_addrs[0];
-
-        let upstream = tokio::time::timeout(
-            Duration::from_secs(self.config.connect_timeout_seconds),
-            TcpStream::connect(target_addr),
-        )
-        .await
-        .context("upstream connect timeout")?
-        .with_context(|| format!("failed to connect upstream {target_addr}"))?;
 
         stream
             .write_all(b"OK\n")
@@ -945,6 +1074,22 @@ impl HttpConnectProxy {
         self.mode
     }
 
+    /// Attach custom resolver/connector seams for deterministic protected enforcement verification.
+    pub fn with_network_seams(
+        mut self,
+        resolver: Arc<dyn OutboundResolver>,
+        connector: Arc<dyn OutboundConnector>,
+        connect_timeout_override: Option<Duration>,
+    ) -> Self {
+        let store = self
+            .protected_store
+            .take()
+            .expect("with_network_seams requires ProtectedHybridPq HTTP CONNECT proxy mode");
+        self.protected_store =
+            Some(store.with_seams(resolver, connector, connect_timeout_override));
+        self
+    }
+
     pub async fn add_protected_session(
         &self,
         session: ProtectedGatewaySession,
@@ -1221,8 +1366,14 @@ async fn handle_connect_proxy(
             return Ok(());
         };
 
-        let (entry, safe_addrs, remaining_ttl) = match store
-            .authorize_connection(session_id, channel_token, Protocol::Tcp, &target)
+        let (entry, upstream, target_addr, remaining_ttl) = match store
+            .authorize_and_connect(
+                session_id,
+                channel_token,
+                Protocol::Tcp,
+                &target,
+                Duration::from_secs(config.connect_timeout_secs),
+            )
             .await
         {
             Ok(v) => v,
@@ -1245,7 +1396,7 @@ async fn handle_connect_proxy(
                 return Ok(());
             }
             Err(ProtectedRejection::Upstream(msg)) => {
-                warn!(%peer_addr, target = %target, "protected CONNECT resolution failed: {msg}");
+                warn!(%peer_addr, target = %target, "protected CONNECT upstream failed: {msg}");
                 write_half
                     .write_all(
                         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1253,26 +1404,8 @@ async fn handle_connect_proxy(
                     .await?;
                 return Ok(());
             }
-        };
-
-        let target_addr = safe_addrs[0];
-        let upstream = match tokio::time::timeout(
-            Duration::from_secs(config.connect_timeout_secs),
-            TcpStream::connect(target_addr),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                warn!(target = %target_addr, "HTTP CONNECT upstream connect failed: {e}");
-                write_half
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await?;
-                return Ok(());
-            }
-            Err(_) => {
+            Err(ProtectedRejection::Timeout(msg)) => {
+                warn!(%peer_addr, target = %target, "protected CONNECT timed out: {msg}");
                 write_half
                     .write_all(
                         b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1384,7 +1517,7 @@ fn validate_session(session: &GatewaySession, provided_token: &str) -> Result<()
         anyhow::bail!("invalid session token");
     }
 
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = now_unix_secs();
     if now >= session.expires_at_epoch_seconds {
         anyhow::bail!("session expired");
     }
@@ -1466,7 +1599,7 @@ mod tests {
             egress_profile: "allowlist_domains".to_string(),
             destination_policy_id: "policy_web_basic_v1".to_string(),
             allowed_destinations: vec!["127.0.0.1".to_string(), "*.example.com".to_string()],
-            expires_at_epoch_seconds: (chrono::Utc::now().timestamp() as u64) + 300,
+            expires_at_epoch_seconds: now_unix_secs() + 300,
         }
     }
 

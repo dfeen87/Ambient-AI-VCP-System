@@ -135,14 +135,12 @@ async fn main() -> Result<()> {
             connect_timeout_seconds,
             idle_timeout_seconds,
         } => {
-            let env_protected = std::env::var("AMBIENT_PROTECTED_MODE")
-                .ok()
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false);
+            let effective_protected = resolve_gateway_protection(protected)?;
+
             run_gateway(
                 listen,
                 sessions_file,
-                protected || env_protected,
+                effective_protected,
                 governance_dir,
                 gateway_id,
                 proxy_listen,
@@ -248,6 +246,38 @@ async fn run_node(
     info!("Shutting down node...");
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_gateway_protection(protected: bool) -> Result<bool> {
+    let env_val = std::env::var("ENVIRONMENT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let profile_val = std::env::var("AMBIENT_DEPLOYMENT_PROFILE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw_protected = std::env::var("AMBIENT_PROTECTED_MODE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase());
+    let env_protected = matches!(raw_protected.as_deref(), Some("1" | "true" | "yes"));
+    let env_explicitly_disabled = matches!(raw_protected.as_deref(), Some("0" | "false" | "no"));
+    let requires_protected = matches!(env_val.as_str(), "production" | "prod")
+        || matches!(profile_val.as_str(), "production" | "protected");
+
+    let effective_protected = protected || env_protected;
+    if requires_protected && (!effective_protected || env_explicitly_disabled) {
+        anyhow::bail!(
+            "Production/protected deployment profile forbids legacy gateway mode; pass --protected with --governance-dir (or set AMBIENT_PROTECTED_MODE=true)"
+        );
+    }
+    if protected && env_explicitly_disabled {
+        anyhow::bail!(
+            "Conflicting configuration: --protected flag conflicts with AMBIENT_PROTECTED_MODE=false"
+        );
+    }
+    Ok(effective_protected)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -490,5 +520,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // 4. Production deployment profile rejects legacy mode and conflicting flags.
+        std::env::set_var("ENVIRONMENT", "production");
+        std::env::remove_var("AMBIENT_PROTECTED_MODE");
+        assert!(resolve_gateway_protection(false).is_err());
+        assert!(resolve_gateway_protection(true).unwrap());
+        std::env::set_var("AMBIENT_PROTECTED_MODE", "false");
+        assert!(resolve_gateway_protection(true).is_err());
+        std::env::remove_var("ENVIRONMENT");
+        std::env::remove_var("AMBIENT_PROTECTED_MODE");
     }
 }

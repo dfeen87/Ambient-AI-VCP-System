@@ -33,11 +33,11 @@ utoipa = { version = "4.2", features = ["axum_extras"] }
 
 # Additional utilities
 uuid = { version = "1.10", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "serde"] }
 
 # Database (PostgreSQL-only sqlx-core + sqlx-postgres; excludes unused sqlx-mysql/sqlx-sqlite drivers)
-sqlx-core = { version = "0.8", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "migrate", "chrono", "uuid"] }
-sqlx-postgres = { version = "0.8", features = ["chrono", "uuid", "migrate", "json"] }
+sqlx-core = { version = "0.8", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "migrate", "time", "uuid"] }
+sqlx-postgres = { version = "0.8", features = ["time", "uuid", "migrate", "json"] }
 
 # Authentication
 jsonwebtoken = "9.3"

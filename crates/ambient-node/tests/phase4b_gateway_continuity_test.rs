@@ -12,10 +12,11 @@ use ambient_node::offline::AuthorizedPolicyBundle;
 use ambient_node::{
     BackhaulPath, DataPlaneGateway, EgressPolicy, EgressRule, GatewayConfig, GatewaySecurityMode,
     GatewaySession, GovernedCredentialAction, HttpConnectProxy, HttpConnectProxyConfig, IpCidr,
-    LocalPolicyCache, LocalSessionManager, NodeState, PersistentAuditQueue,
-    PersistentOfflineGovernanceStore, ProtectedGatewaySession, ProtectedPeerPolicySyncMessage,
-    ProtectedSessionLease, ProtectedSessionLeaseClaims, ProtectedSigningParams, Protocol,
-    RevocationFreshnessStatus, StaticBackhaulMonitor, StructuredEgressPolicy,
+    LocalPolicyCache, LocalSessionManager, NodeState, OutboundConnector, OutboundResolver,
+    PersistentAuditQueue, PersistentOfflineGovernanceStore, ProtectedGatewaySession,
+    ProtectedPeerPolicySyncMessage, ProtectedSessionLease, ProtectedSessionLeaseClaims,
+    ProtectedSigningParams, Protocol, RevocationFreshnessStatus, StaticBackhaulMonitor,
+    StructuredEgressPolicy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -948,4 +949,440 @@ async fn phase4c_hardening_ssrf_ipv4_mapped_protocol_escalation_bundle_tamper_an
     assert!(mgr.reconcile_on_reconnect().is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase4c1_dns_rebinding_mixed_responses_revocation_fallback_and_outbound_invariant() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Mutex;
+
+    struct ScriptedResolver {
+        responses: Mutex<std::collections::VecDeque<Vec<SocketAddr>>>,
+        hang: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        on_resolve_revoke: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl std::fmt::Debug for ScriptedResolver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedResolver").finish()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundResolver for ScriptedResolver {
+        async fn resolve(&self, _socket_target: &str) -> std::io::Result<Vec<SocketAddr>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            if let Some(cb) = &self.on_resolve_revoke {
+                cb();
+            }
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default();
+            Ok(next)
+        }
+    }
+
+    struct MappingConnector {
+        echo_addr: SocketAddr,
+        attempts: Mutex<Vec<SocketAddr>>,
+        fail_first_attempts: std::sync::atomic::AtomicUsize,
+        on_connect_attempt: Option<Arc<dyn Fn(SocketAddr) + Send + Sync>>,
+    }
+
+    impl std::fmt::Debug for MappingConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MappingConnector").finish()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundConnector for MappingConnector {
+        async fn connect(&self, target: SocketAddr) -> std::io::Result<TcpStream> {
+            self.attempts.lock().unwrap().push(target);
+            if let Some(cb) = &self.on_connect_attempt {
+                cb(target);
+            }
+            let rem = self
+                .fail_first_attempts
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if rem > 0 {
+                self.fail_first_attempts
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "scripted primary upstream failure",
+                ));
+            }
+            TcpStream::connect(self.echo_addr).await
+        }
+    }
+
+    let env = setup_protected_env();
+    let echo_addr = spawn_echo_server().await;
+    let permitted_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 443);
+    let permitted_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)), 443);
+
+    // Policy allows public `api.trusted.example:443` while blocking loopback/private/link-local/CGNAT/IPv4-mapped ranges.
+    let policy = StructuredEgressPolicy {
+        id: "pol-dns-hardening".into(),
+        rules: vec![EgressRule::ExactHost {
+            host: "api.trusted.example".into(),
+            ports: vec![443],
+            protocols: vec![Protocol::Tcp],
+        }],
+        deny_cidrs: StructuredEgressPolicy::default_ssrf_deny_cidrs(),
+        enforce_resolved_ip_check: true,
+    };
+
+    // 1. Validate prohibited IP ranges & IPv4-mapped IPv6 directly at policy boundary.
+    let parsed_domain = policy
+        .validate_destination(Protocol::Tcp, "api.trusted.example:443")
+        .unwrap();
+    for bad_ip in [
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 5)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        IpAddr::V6("fe80::1".parse().unwrap()),
+    ] {
+        // Mixed permitted + prohibited response must ALWAYS fail closed.
+        let mixed = [permitted_a, SocketAddr::new(bad_ip, 443)];
+        assert!(
+            policy
+                .validate_resolved_addrs(&parsed_domain, &mixed)
+                .is_err(),
+            "mixed response with {bad_ip} must be denied"
+        );
+    }
+    // Mismatched port from resolver must also fail closed.
+    assert!(policy
+        .validate_resolved_addrs(&parsed_domain, &[SocketAddr::new(permitted_a.ip(), 8443)])
+        .is_err());
+
+    // 2. HTTP CONNECT proxy: single resolution, DNS rebinding, empty response, timeout, and fallback.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = free.local_addr().unwrap();
+    drop(free);
+
+    let resolver = Arc::new(ScriptedResolver {
+        responses: Mutex::new(
+            vec![
+                // Call 1: legitimate single public SocketAddr -> connects once to `permitted_a` (no second resolve!)
+                vec![permitted_a],
+                // Call 2 (DNS rebinding to loopback on next connection) -> rejected with 403, ZERO connects
+                vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                    443,
+                )],
+                // Call 3 (mixed permitted + IPv4-mapped metadata IP) -> rejected with 403, ZERO connects
+                vec![
+                    permitted_a,
+                    SocketAddr::new(IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()), 443),
+                ],
+                // Call 4 (empty DNS answer) -> rejected with 403, ZERO connects
+                vec![],
+                // Call 5 (fallback after permitted_a fails connect) -> tries permitted_a then permitted_b
+                vec![permitted_a, permitted_b],
+            ]
+            .into(),
+        ),
+        hang: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_resolve_revoke: None,
+    });
+    let connector = Arc::new(MappingConnector {
+        echo_addr,
+        attempts: Mutex::new(Vec::new()),
+        fail_first_attempts: std::sync::atomic::AtomicUsize::new(0),
+        on_connect_attempt: None,
+    });
+
+    let registry_lock = Arc::new(RwLock::new(env.registry.clone()));
+    let proxy = HttpConnectProxy::new_protected(
+        HttpConnectProxyConfig {
+            listen_addr: proxy_addr.to_string(),
+            session_token: String::new(),
+            enabled: true,
+            connect_timeout_secs: 1,
+            idle_timeout_secs: 10,
+        },
+        "proxy-dns-seam",
+        registry_lock.clone(),
+    )
+    .with_network_seams(
+        resolver.clone(),
+        connector.clone(),
+        Some(Duration::from_millis(60)),
+    );
+
+    let sess = make_gateway_session(
+        &env,
+        "sess-dns-1",
+        "proxy-dns-seam",
+        "ChanTokDns1",
+        "n-dns-1",
+        policy.clone(),
+        600,
+        600,
+    );
+    proxy.add_protected_session(sess, env.now).await.unwrap();
+
+    let proxy_runner = proxy.clone();
+    tokio::spawn(async move {
+        let _ = proxy_runner.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let send_connect = |dest: &str| {
+        let dest = dest.to_string();
+        async move {
+            let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: Bearer sess-dns-1:ChanTokDns1\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 128];
+            let n = c.read(&mut buf).await.unwrap();
+            (String::from_utf8_lossy(&buf[..n]).to_string(), c)
+        }
+    };
+
+    // Call 1: succeeds against exact permitted_a
+    let (resp1, _c1) = send_connect("api.trusted.example:443").await;
+    assert!(resp1.starts_with("HTTP/1.1 200"), "resp1={resp1}");
+    assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(*connector.attempts.lock().unwrap(), vec![permitted_a]);
+
+    // Call 2: DNS rebinding returns 403 and performs ZERO new connect attempts
+    let (resp2, _) = send_connect("api.trusted.example:443").await;
+    assert!(resp2.starts_with("HTTP/1.1 403"), "resp2={resp2}");
+    assert_eq!(connector.attempts.lock().unwrap().len(), 1);
+
+    // Call 3: Mixed response returns 403 and performs ZERO new connect attempts
+    let (resp3, _) = send_connect("api.trusted.example:443").await;
+    assert!(resp3.starts_with("HTTP/1.1 403"), "resp3={resp3}");
+    assert_eq!(connector.attempts.lock().unwrap().len(), 1);
+
+    // Call 4: Empty DNS response returns 403 and performs ZERO new connect attempts
+    let (resp4, _) = send_connect("api.trusted.example:443").await;
+    assert!(resp4.starts_with("HTTP/1.1 403"), "resp4={resp4}");
+    assert_eq!(connector.attempts.lock().unwrap().len(), 1);
+
+    // Call 5: Fallback from failed `permitted_a` to `permitted_b` succeeds cleanly with 200
+    connector
+        .fail_first_attempts
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (resp5, _c5) = send_connect("api.trusted.example:443").await;
+    assert!(resp5.starts_with("HTTP/1.1 200"), "resp5={resp5}");
+    assert_eq!(
+        *connector.attempts.lock().unwrap(),
+        vec![permitted_a, permitted_a, permitted_b]
+    );
+
+    // Call 6: Resolution timeout returns 504 Gateway Timeout and performs ZERO connect attempts
+    resolver
+        .hang
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (resp6, _) = send_connect("api.trusted.example:443").await;
+    assert!(resp6.starts_with("HTTP/1.1 504"), "resp6={resp6}");
+    assert_eq!(connector.attempts.lock().unwrap().len(), 3);
+
+    // 3. Revocation DURING DNS resolution prevents outbound connection on DataPlaneGateway too!
+    let free_gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = free_gw.local_addr().unwrap();
+    drop(free_gw);
+
+    let gw_reg = Arc::new(RwLock::new(env.registry.clone()));
+    let gw_revoke_trigger = gw_reg.clone();
+    let gw_revoke_sig = env
+        .root_kp
+        .sign_protected(
+            "root-1",
+            1,
+            "rev-during-dns",
+            env.now + 300,
+            &canonical_revoke_credential_payload("sess-1", 1),
+        )
+        .unwrap();
+    let now_for_cb = env.now;
+    let resolver_revoking = Arc::new(ScriptedResolver {
+        responses: Mutex::new(vec![vec![permitted_a]].into()),
+        hang: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_resolve_revoke: Some(Arc::new(move || {
+            let mut r = gw_revoke_trigger
+                .try_write()
+                .expect("lock uncontended during resolve");
+            r.revoke_credential("sess-1", &gw_revoke_sig, now_for_cb)
+                .unwrap();
+        })),
+    });
+    let gw_connector = Arc::new(MappingConnector {
+        echo_addr,
+        attempts: Mutex::new(Vec::new()),
+        fail_first_attempts: std::sync::atomic::AtomicUsize::new(0),
+        on_connect_attempt: None,
+    });
+    let gw = DataPlaneGateway::new_protected(
+        GatewayConfig {
+            listen_addr: gw_addr.to_string(),
+            connect_timeout_seconds: 1,
+            idle_timeout_seconds: 10,
+        },
+        "gw-dns-seam",
+        gw_reg.clone(),
+    )
+    .with_network_seams(
+        resolver_revoking,
+        gw_connector.clone(),
+        Some(Duration::from_millis(200)),
+    );
+    let gw_sess = make_gateway_session(
+        &env,
+        "gw-dns-rev",
+        "gw-dns-seam",
+        "GwTok1",
+        "n-gw-dns",
+        policy,
+        600,
+        600,
+    );
+    gw.add_protected_session(gw_sess, env.now).await.unwrap();
+    let gw_runner = gw.clone();
+    tokio::spawn(async move {
+        let _ = gw_runner.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut gw_client = TcpStream::connect(gw_addr).await.unwrap();
+    let req = serde_json::json!({
+        "session_id": "gw-dns-rev",
+        "session_token": "GwTok1",
+        "destination": "api.trusted.example:443",
+    })
+    .to_string();
+    gw_client.write_all(req.as_bytes()).await.unwrap();
+    gw_client.write_all(b"\n").await.unwrap();
+    let mut eof = [0u8; 8];
+    assert_eq!(
+        gw_client.read(&mut eof).await.unwrap_or(0),
+        0,
+        "credential revocation during DNS resolution must block outbound connect"
+    );
+    assert!(
+        gw_connector.attempts.lock().unwrap().is_empty(),
+        "no outbound connect may occur after credential revocation during resolution"
+    );
+
+    // 4. Fallback blocked if credential revocation occurs after primary target failure (`permitted_a` fails -> `permitted_b` must NOT be attempted).
+    let free_fb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_proxy_addr = free_fb.local_addr().unwrap();
+    drop(free_fb);
+    let fb_reg = Arc::new(RwLock::new(env.registry.clone()));
+    let fb_reg_cb = fb_reg.clone();
+    let fb_rev_sig = env
+        .root_kp
+        .sign_protected(
+            "root-1",
+            1,
+            "rev-on-fb-fail",
+            env.now + 300,
+            &canonical_revoke_credential_payload("sess-1", 1),
+        )
+        .unwrap();
+    let now_fb = env.now;
+    let fb_resolver = Arc::new(ScriptedResolver {
+        responses: Mutex::new(vec![vec![permitted_a, permitted_b]].into()),
+        hang: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_resolve_revoke: None,
+    });
+    let fb_connector = Arc::new(MappingConnector {
+        echo_addr,
+        attempts: Mutex::new(Vec::new()),
+        fail_first_attempts: std::sync::atomic::AtomicUsize::new(1),
+        on_connect_attempt: Some(Arc::new(move |_| {
+            let mut r = fb_reg_cb
+                .try_write()
+                .expect("lock uncontended during connect");
+            let _ = r.revoke_credential("sess-1", &fb_rev_sig, now_fb);
+        })),
+    });
+    let fb_proxy = HttpConnectProxy::new_protected(
+        HttpConnectProxyConfig {
+            listen_addr: fb_proxy_addr.to_string(),
+            session_token: String::new(),
+            enabled: true,
+            connect_timeout_secs: 1,
+            idle_timeout_secs: 10,
+        },
+        "proxy-fb-rev",
+        fb_reg.clone(),
+    )
+    .with_network_seams(
+        fb_resolver,
+        fb_connector.clone(),
+        Some(Duration::from_millis(100)),
+    );
+    let fb_pol = StructuredEgressPolicy {
+        id: "pol-fb".into(),
+        rules: vec![EgressRule::ExactHost {
+            host: "api.trusted.example".into(),
+            ports: vec![443],
+            protocols: vec![Protocol::Tcp],
+        }],
+        deny_cidrs: StructuredEgressPolicy::default_ssrf_deny_cidrs(),
+        enforce_resolved_ip_check: true,
+    };
+    let fb_sess = make_gateway_session(
+        &env,
+        "sess-fb-1",
+        "proxy-fb-rev",
+        "ChanFb1",
+        "n-fb-1",
+        fb_pol,
+        600,
+        600,
+    );
+    fb_proxy
+        .add_protected_session(fb_sess, env.now)
+        .await
+        .unwrap();
+    let fb_runner = fb_proxy.clone();
+    tokio::spawn(async move {
+        let _ = fb_runner.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut c_fb = TcpStream::connect(fb_proxy_addr).await.unwrap();
+    c_fb.write_all(
+        b"CONNECT api.trusted.example:443 HTTP/1.1\r\nProxy-Authorization: Bearer sess-fb-1:ChanFb1\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut fb_buf = [0u8; 128];
+    let n_fb = c_fb.read(&mut fb_buf).await.unwrap();
+    let fb_text = String::from_utf8_lossy(&fb_buf[..n_fb]);
+    assert!(
+        fb_text.starts_with("HTTP/1.1 407"),
+        "expected 407 when revoked before fallback, got: {fb_text}"
+    );
+    assert_eq!(
+        *fb_connector.attempts.lock().unwrap(),
+        vec![permitted_a],
+        "fallback permitted_b must NOT be attempted after credential revocation"
+    );
 }

@@ -23,7 +23,8 @@ async fn main() -> Result<()> {
     api_server::auth::validate_hash_pepper_configuration()?;
 
     // Initialize database connection and protected governance mode
-    let protected_mode = AppState::protected_mode_from_env();
+    let protected_mode = AppState::resolve_protected_mode_from_env()
+        .map_err(|e| anyhow::anyhow!("Deployment profile check failed: {e:?}"))?;
     let pool = if let Some(db_config) = db::DatabaseConfig::from_env()? {
         let pool = db::create_pool(&db_config).await?;
 

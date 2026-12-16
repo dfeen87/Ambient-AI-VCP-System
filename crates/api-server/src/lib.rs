@@ -128,7 +128,7 @@ async fn health_check() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "healthy".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: state::format_rfc3339(time::OffsetDateTime::now_utc()),
     })
 }
 
@@ -335,7 +335,7 @@ async fn update_heartbeat(
     Ok(Json(serde_json::json!({
         "message": "Heartbeat updated successfully",
         "node_id": node_id,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": state::format_rfc3339(time::OffsetDateTime::now_utc()),
         "health_score": result.health_score,
         "node_status": result.node_status,
         "active_tasks": result.active_task_count,
@@ -928,7 +928,7 @@ async fn login(
     // Generate refresh token
     let refresh_token = auth::generate_refresh_token();
     let refresh_token_hash = auth::hash_refresh_token(&refresh_token);
-    let expires_at = chrono::Utc::now() + chrono::Duration::days(30); // 30 days
+    let expires_at = time::OffsetDateTime::now_utc() + time::Duration::days(30); // 30 days
 
     // Store refresh token in database
     sqlx::query(
@@ -990,8 +990,8 @@ async fn refresh_token(
     let user_id: Uuid = token_row.get("user_id");
     let username: String = token_row.get("username");
     let role: String = token_row.get("role");
-    let expires_at: chrono::DateTime<chrono::Utc> = token_row.get("expires_at");
-    let revoked_at: Option<chrono::DateTime<chrono::Utc>> = token_row.get("revoked_at");
+    let expires_at: time::OffsetDateTime = token_row.get("expires_at");
+    let revoked_at: Option<time::OffsetDateTime> = token_row.get("revoked_at");
 
     // Check if token is revoked
     if revoked_at.is_some() {
@@ -999,7 +999,7 @@ async fn refresh_token(
     }
 
     // Check if token is expired
-    if expires_at < chrono::Utc::now() {
+    if expires_at < time::OffsetDateTime::now_utc() {
         return Err(ApiError::unauthorized("Refresh token has expired"));
     }
 
@@ -1022,7 +1022,7 @@ async fn refresh_token(
     // Generate new refresh token
     let new_refresh_token = auth::generate_refresh_token();
     let new_token_hash = auth::hash_refresh_token(&new_refresh_token);
-    let new_expires_at = chrono::Utc::now() + chrono::Duration::days(30);
+    let new_expires_at = time::OffsetDateTime::now_utc() + time::Duration::days(30);
 
     // Store new refresh token
     sqlx::query(

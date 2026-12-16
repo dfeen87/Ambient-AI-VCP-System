@@ -22,8 +22,9 @@ RUN apt-get update && \
     tar -xzf /tmp/wasmedge.tar.gz -C /usr/local --strip-components=1 && \
     rm -f /tmp/wasmedge.tar.gz
 
-# Copy workspace manifests & lockfile
+# Copy workspace manifests, lockfile, and minimal vendored patches
 COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
 COPY crates ./crates
 
 # Generate self-hosted font assets required by embedded api-server assets
