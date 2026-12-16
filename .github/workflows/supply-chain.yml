@@ -29,6 +29,7 @@ jobs:
         run: cargo audit --file Cargo.lock
 
       - name: License, ban, and source policy enforcement (cargo-deny)
+        if: ${{ !cancelled() }}
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
@@ -36,6 +37,8 @@ jobs:
           manifest-path: ./Cargo.toml
 
       - name: Generate SPDX Software Bill of Materials (SBOM)
+        if: ${{ !cancelled() }}
+        id: sbom
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: "."
@@ -44,6 +47,7 @@ jobs:
           upload-artifact: "false"
 
       - name: Validate workflow least-privilege and SHA-pinning hygiene
+        if: ${{ !cancelled() }}
         run: |
           python3 -c '
           import glob, re
@@ -65,6 +69,7 @@ jobs:
           '
 
       - name: Upload SPDX SBOM artifact
+        if: ${{ !cancelled() && steps.sbom.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ambient-vcp-sbom
