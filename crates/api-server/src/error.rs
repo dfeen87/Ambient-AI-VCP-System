@@ -133,14 +133,16 @@ impl From<anyhow::Error> for ApiError {
 }
 
 /// Convert sqlx errors to API errors with safe error handling
-impl From<sqlx::Error> for ApiError {
-    fn from(err: sqlx::Error) -> Self {
+impl From<crate::sqlx::Error> for ApiError {
+    fn from(err: crate::sqlx::Error) -> Self {
         // Log the full error for debugging
         tracing::error!("Database error: {:?}", err);
 
         match err {
-            sqlx::Error::RowNotFound => ApiError::not_found("The requested resource was not found"),
-            sqlx::Error::Database(db_err) => {
+            crate::sqlx::Error::RowNotFound => {
+                ApiError::not_found("The requested resource was not found")
+            }
+            crate::sqlx::Error::Database(db_err) => {
                 // Check for constraint violations (e.g., unique constraint)
                 if let Some(constraint) = db_err.constraint() {
                     if constraint.contains("unique") || constraint.contains("pkey") {
@@ -153,7 +155,7 @@ impl From<sqlx::Error> for ApiError {
                 // For other database errors, return a generic message
                 ApiError::internal_error("A database error occurred. Please try again later.")
             }
-            sqlx::Error::PoolTimedOut => ApiError::service_unavailable(
+            crate::sqlx::Error::PoolTimedOut => ApiError::service_unavailable(
                 "The service is temporarily unavailable. Please try again later.",
             ),
             _ => {

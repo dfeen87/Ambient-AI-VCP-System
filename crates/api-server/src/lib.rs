@@ -14,6 +14,7 @@
 // - `handlers/auth.rs`     — Authentication and session handlers
 // - `handlers/health.rs`   — Health-check endpoint
 // - `handlers/proofs.rs`   — ZK proof verification handlers
+use crate::sqlx::Row;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -21,7 +22,6 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use sqlx::Row;
 use std::{sync::Arc, time::Duration};
 use tower_http::services::ServeDir;
 use tracing::{error, info};
@@ -34,6 +34,19 @@ pub mod error;
 pub mod middleware;
 pub mod models;
 pub mod rate_limit;
+/// PostgreSQL-only `sqlx` compatibility facade exposing `sqlx-core` and `sqlx-postgres`
+/// without compiling or linking unused MySQL/SQLite drivers.
+pub mod sqlx {
+    pub use sqlx_core::error::Error;
+    pub use sqlx_core::executor::Executor;
+    pub use sqlx_core::migrate;
+    pub use sqlx_core::query::{query, query_with};
+    pub use sqlx_core::query_as::{query_as, query_as_with};
+    pub use sqlx_core::query_scalar::query_scalar;
+    pub use sqlx_core::row::Row;
+    pub use sqlx_core::transaction::Transaction;
+    pub use sqlx_postgres::{self as postgres, PgPool, Postgres};
+}
 pub mod state;
 
 use error::{ApiError, ApiResult};

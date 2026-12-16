@@ -168,6 +168,12 @@ impl MeshCoordinator {
                 registry.current_epoch()
             ));
         }
+        if self.authorized_tasks.contains_key(&task.id) {
+            return Err(anyhow!(
+                "task '{}' is already authorized; refusing to overwrite context",
+                task.id
+            ));
+        }
 
         // Fail closed unless this coordinator explicitly trusts the referenced circuit VK.
         self.trusted_vk_store
@@ -218,6 +224,9 @@ impl MeshCoordinator {
         claim: ExecutionIntegrityClaim,
     ) -> Result<CanonicalTaskCommitment> {
         let proof = proof.ok_or_else(|| anyhow!("missing required ZK proof"))?;
+        if result.node_id.is_empty() {
+            return Err(anyhow!("task result missing worker node_id"));
+        }
 
         if let Some(raw_proof) = &result.proof {
             if raw_proof != &proof.proof_data {

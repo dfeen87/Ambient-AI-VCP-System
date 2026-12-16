@@ -821,3 +821,131 @@ fn multi_backhaul_continuity_offline_freshness_vs_revocation_and_reconcile() {
 
     let _ = std::fs::remove_file(audit_path);
 }
+
+#[tokio::test]
+async fn phase4c_hardening_ssrf_ipv4_mapped_protocol_escalation_bundle_tamper_and_dos_bounds() {
+    // 1. IPv4-mapped IPv6 SSRF bypass (`[::ffff:127.0.0.1]:443`) rejected by default_ssrf_deny_cidrs.
+    let ssrf_pol = StructuredEgressPolicy {
+        id: "pol-ipv4-mapped".into(),
+        rules: vec![EgressRule::IpCidr {
+            cidr: IpCidr::parse("0.0.0.0/0").unwrap(),
+            ports: vec![443],
+            protocols: vec![Protocol::Tcp],
+        }],
+        deny_cidrs: StructuredEgressPolicy::default_ssrf_deny_cidrs(),
+        enforce_resolved_ip_check: true,
+    };
+    assert!(ssrf_pol
+        .validate_destination(Protocol::Tcp, "[::ffff:127.0.0.1]:443")
+        .is_err());
+    assert!(ssrf_pol
+        .validate_destination(Protocol::Tcp, "[::ffff:10.0.0.1]:443")
+        .is_err());
+
+    // 2. Gateway rejects protocol escalation (`allowed_protocols = [Https]` cannot open `Protocol::Tcp` tunnel)
+    // and `HttpConnectProxy` rejects oversized header flood cleanly.
+    let env = setup_protected_env();
+    let echo_addr = spawn_echo_server().await;
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = free.local_addr().unwrap();
+    drop(free);
+
+    let reg_lock = Arc::new(RwLock::new(env.registry.clone()));
+    let gw = DataPlaneGateway::new_protected(
+        GatewayConfig {
+            listen_addr: gw_addr.to_string(),
+            connect_timeout_seconds: 5,
+            idle_timeout_seconds: 15,
+        },
+        "gw-prot-esc",
+        reg_lock.clone(),
+    );
+    let pol = loopback_policy("pol-proto-esc", echo_addr.port(), false);
+    let claims = ProtectedSessionLeaseClaims {
+        session_id: "sess-https-only".into(),
+        subject_node_id: "node-c".into(),
+        audience: "gw-prot-esc".into(),
+        service_scope: "relay".into(),
+        egress_policy_id: pol.id.clone(),
+        egress_policy_digest: pol.canonical_digest(),
+        authorization_epoch: 1,
+        nonce: "n-https-only".into(),
+        issued_at: env.now.saturating_sub(10),
+        expires_at: env.now + 600,
+        offline_freshness_deadline: env.now + 600,
+        max_duration_secs: 600,
+        max_bandwidth_mbps: 50,
+        allowed_protocols: vec![Protocol::Https], // Note: Tcp NOT allowed!
+    };
+    let lease = ProtectedSessionLease::sign("sess-1", claims, &env.sess_kp).unwrap();
+    gw.add_protected_session(
+        ProtectedGatewaySession {
+            lease,
+            channel_token: "chan-tok".into(),
+            structured_policy: pol,
+        },
+        env.now,
+    )
+    .await
+    .unwrap();
+
+    let gw_runner = gw.clone();
+    tokio::spawn(async move {
+        let _ = gw_runner.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut client = TcpStream::connect(gw_addr).await.unwrap();
+    let req = serde_json::json!({
+        "session_id": "sess-https-only",
+        "session_token": "chan-tok",
+        "destination": echo_addr.to_string(),
+    })
+    .to_string();
+    client.write_all(req.as_bytes()).await.unwrap();
+    client.write_all(b"\n").await.unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        client.read(&mut buf).await.unwrap_or(0),
+        0,
+        "DataPlaneGateway must reject Protocol::Tcp when lease only authorizes Protocol::Https"
+    );
+
+    // 3. PersistentOfflineGovernanceStore rejects tampering with persisted egress_policies!
+    let dir = env::temp_dir().join(format!("phase4c-tamper-{}", uuid::Uuid::new_v4()));
+    let store = PersistentOfflineGovernanceStore::new(&dir);
+    let mut cache = LocalPolicyCache::new_protected(env.registry.clone());
+    cache
+        .upsert_egress_policy(EgressPolicy {
+            id: "pol-good".into(),
+            allowed_destinations: vec!["https://good.example".into()],
+        })
+        .unwrap();
+    store
+        .save_cache(&cache, "root-1", "snap-ok", env.now + 600, &env.root_kp)
+        .unwrap();
+
+    let snap_path = dir.join("governance_snapshot.json");
+    let mut json_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+    json_val["egress_policies"][0]["allowed_destinations"][0] =
+        serde_json::Value::String("https://evil.example".into());
+    std::fs::write(&snap_path, serde_json::to_vec_pretty(&json_val).unwrap()).unwrap();
+    assert!(
+        store.load_protected_cache(env.now).is_err(),
+        "tampering with persisted egress_policies must fail bundle signature verification"
+    );
+
+    // 4. LocalSessionManager::reconcile_on_reconnect rejects tampered audit log!
+    let audit_path = dir.join("audit_tamper.log");
+    let q = PersistentAuditQueue::new(&audit_path);
+    q.append("session_activated", "s1", "ok", 0, env.now)
+        .unwrap();
+    let mut log_text = std::fs::read_to_string(&audit_path).unwrap();
+    log_text = log_text.replace("session_activated", "tampered_event");
+    std::fs::write(&audit_path, log_text).unwrap();
+    let mut mgr = LocalSessionManager::new(cache, q);
+    assert!(mgr.reconcile_on_reconnect().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

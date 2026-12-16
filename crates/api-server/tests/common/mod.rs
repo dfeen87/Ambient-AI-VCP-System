@@ -6,7 +6,7 @@
 /// This module provides helper functions for setting up test databases
 /// and creating test fixtures.
 
-use sqlx::PgPool;
+use api_server::sqlx::{self, PgPool};
 
 /// Create a test database pool for integration tests
 /// 
@@ -36,7 +36,9 @@ async fn create_real_test_pool(database_url: &str) -> PgPool {
         .expect("Failed to connect to test database");
 
     // Run migrations
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("Failed to load migrations")
         .run(&pool)
         .await
         .expect("Failed to run migrations on test database");

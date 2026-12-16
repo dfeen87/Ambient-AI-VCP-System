@@ -18,8 +18,8 @@
 /// - `state/auth.rs`     — Auth-related state operations
 use crate::error::{ApiError, ApiResult};
 use crate::models::*;
+use crate::sqlx::{self, PgPool, Row};
 use federated_learning::{FederatedAggregator, LayerWeights, ModelWeights, PrivacyBudget};
-use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -55,6 +55,8 @@ pub struct AppState {
     trusted_vk_store: Arc<RwLock<zk_prover::TrustedVerificationKeyStore>>,
     /// Active governed trust registry for epoch/credential/receipt verification.
     trust_registry: Arc<RwLock<Option<trust_governance::TrustRegistry>>>,
+    /// When `true`, protected deployment mode forbids LegacyClassical fallback and missing governance state.
+    protected_mode: bool,
 }
 
 impl AppState {
@@ -128,7 +130,59 @@ impl AppState {
             auth_config: None,
             trusted_vk_store: Arc::new(RwLock::new(zk_prover::TrustedVerificationKeyStore::new())),
             trust_registry: Arc::new(RwLock::new(None)),
+            protected_mode: false,
         }
+    }
+
+    /// Parse `AMBIENT_PROTECTED_MODE` environment flag (`"true"`, `"1"`, `"yes"`).
+    pub fn protected_mode_from_env() -> bool {
+        std::env::var("AMBIENT_PROTECTED_MODE")
+            .ok()
+            .map(|v| {
+                let s = v.trim().to_ascii_lowercase();
+                matches!(s.as_str(), "1" | "true" | "yes")
+            })
+            .unwrap_or(false)
+    }
+
+    /// Configure explicit protected deployment enforcement (forbids legacy fallback & missing governance state).
+    pub fn with_protected_mode(mut self, protected_mode: bool) -> Self {
+        self.protected_mode = protected_mode;
+        self
+    }
+
+    pub fn is_protected_mode(&self) -> bool {
+        self.protected_mode
+    }
+
+    /// Execute startup governance initialization.
+    ///
+    /// When a PostgreSQL pool is configured, reloads persisted governance state,
+    /// credentials, revocations, replay guard, and trusted verification keys.
+    /// When `protected_mode` is enabled, fails closed if DB, `TrustRegistry`,
+    /// or `TrustedVerificationKeyStore` is absent, empty, or corrupted.
+    pub async fn bootstrap_protected_startup(&self) -> ApiResult<()> {
+        if self.db.is_some() {
+            self.load_persisted_governance().await?;
+        } else if self.protected_mode {
+            return Err(ApiError::service_unavailable(
+                "Protected startup rejected: database persistence is required in protected mode",
+            ));
+        }
+
+        if self.protected_mode {
+            if self.trust_registry.read().await.is_none() {
+                return Err(ApiError::service_unavailable(
+                    "Protected startup rejected: active TrustRegistry not found in persisted governance state",
+                ));
+            }
+            if self.trusted_vk_store.read().await.is_empty() {
+                return Err(ApiError::service_unavailable(
+                    "Protected startup rejected: at least one active trusted verification key is required",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Builder helper to register a trusted public verification key in memory at startup.
@@ -252,6 +306,11 @@ impl AppState {
         }
         if let Some(reg) = self.trust_registry.read().await.as_ref() {
             return Ok(reg.current_epoch());
+        }
+        if self.protected_mode {
+            return Err(ApiError::service_unavailable(
+                "Mandatory governance epoch unavailable in protected mode",
+            ));
         }
         Ok(1)
     }
@@ -518,11 +577,20 @@ impl AppState {
                     .map_err(|e| ApiError::internal_error(e.to_string()))?;
                 *self.trust_registry.write().await = Some(registry);
             }
+        } else {
+            let cred_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM governance_credentials")
+                .fetch_one(db)
+                .await?;
+            if cred_count > 0 {
+                return Err(ApiError::internal_error(
+                    "Corrupted governance persistence: credentials exist without governance_state",
+                ));
+            }
         }
 
         let vk_rows = sqlx::query(
             r#"
-            SELECT circuit_id, verification_key_bytes
+            SELECT circuit_id, vk_fingerprint, verification_key_bytes
             FROM trusted_verifier_keys
             WHERE active = TRUE
             "#,
@@ -533,15 +601,45 @@ impl AppState {
             let mut store = self.trusted_vk_store.write().await;
             for r in vk_rows {
                 let circuit_id: String = r.get("circuit_id");
+                let persisted_fp: String = r.get("vk_fingerprint");
                 let vk = zk_prover::VerificationKey {
                     key_data: r.get("verification_key_bytes"),
                 };
-                store
+                let computed_fp = store
                     .register_trusted_vk(&circuit_id, &vk)
                     .map_err(|e| ApiError::internal_error(e.to_string()))?;
+                if computed_fp != persisted_fp {
+                    return Err(ApiError::internal_error(format!(
+                        "Corrupted trusted verifier key for circuit '{circuit_id}': fingerprint mismatch"
+                    )));
+                }
             }
         }
 
+        Ok(())
+    }
+
+    /// Revoke an active governance credential atomically and persist the revocation + replay guard
+    /// into PostgreSQL so concurrent transactions observe the same-epoch revocation immediately.
+    pub async fn revoke_governance_credential(
+        &self,
+        target_key_id: &str,
+        auth: &trust_governance::HybridSignatureBundle,
+        now_epoch_secs: u64,
+    ) -> ApiResult<()> {
+        let updated_snapshot_reg = {
+            let mut guard = self.trust_registry.write().await;
+            let reg = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::bad_request("No active TrustRegistry configured"))?;
+            reg.revoke_credential(target_key_id, auth, now_epoch_secs)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            reg.clone()
+        };
+        if self.db.is_some() {
+            self.persist_governance_registry(&updated_snapshot_reg)
+                .await?;
+        }
         Ok(())
     }
 
@@ -763,14 +861,22 @@ impl AppState {
 
         let requested_profile = match task.security_profile.as_deref() {
             Some("protected_hybrid_pq") => trust_governance::SecurityProfile::ProtectedHybridPq,
-            Some("legacy_classical") => trust_governance::SecurityProfile::LegacyClassical,
+            Some("legacy_classical") => {
+                if self.protected_mode {
+                    return Err(ApiError::bad_request(
+                        "LegacyClassical security_profile is forbidden in protected deployment mode",
+                    ));
+                }
+                trust_governance::SecurityProfile::LegacyClassical
+            }
             Some(other) => {
                 return Err(ApiError::bad_request(format!(
                     "Unsupported security_profile '{other}'"
                 )));
             }
             None => {
-                if task.verification_key_fingerprint.is_some()
+                if self.protected_mode
+                    || task.verification_key_fingerprint.is_some()
                     || task
                         .circuit_id
                         .as_deref()
@@ -782,6 +888,15 @@ impl AppState {
                 }
             }
         };
+
+        if requested_profile == trust_governance::SecurityProfile::ProtectedHybridPq
+            && self.protected_mode
+            && self.trust_registry.read().await.is_none()
+        {
+            return Err(ApiError::service_unavailable(
+                "Mandatory TrustRegistry unavailable in protected deployment mode",
+            ));
+        }
 
         let (circuit_id, vk_fingerprint) = match requested_profile {
             trust_governance::SecurityProfile::ProtectedHybridPq => {
@@ -817,15 +932,25 @@ impl AppState {
 
         let mut tx = db.begin().await?;
 
-        // Read current governance epoch inside transaction (no hardcoded epoch 1).
+        // Read current governance epoch inside transaction (no hardcoded epoch 1 for protected tasks).
         let epoch_row = sqlx::query(
             "SELECT current_epoch FROM governance_state WHERE singleton_id = 1 FOR SHARE",
         )
         .fetch_optional(&mut *tx)
         .await?;
         let authorization_epoch = match epoch_row {
-            Some(r) => r.get::<i64, _>("current_epoch") as u64,
-            None => 1,
+            Some(r) => u64::try_from(r.get::<i64, _>("current_epoch"))
+                .map_err(|_| ApiError::internal_error("Invalid negative governance epoch"))?,
+            None => {
+                if requested_profile == trust_governance::SecurityProfile::ProtectedHybridPq
+                    || self.protected_mode
+                {
+                    return Err(ApiError::service_unavailable(
+                        "Mandatory governance_state unavailable; refusing fallback epoch for protected task",
+                    ));
+                }
+                1
+            }
         };
 
         let auth_ctx = build_api_task_context(
@@ -2508,9 +2633,7 @@ impl AppState {
         let stored_result: Option<serde_json::Value> = task_row.get("result");
         let require_proof: bool = task_row.get("require_proof");
         let auth_profile_str: Option<String> = task_row.get("security_profile");
-        let auth_epoch: u64 = task_row
-            .get::<Option<i64>, _>("authorization_epoch")
-            .unwrap_or(1) as u64;
+        let auth_epoch_opt: Option<i64> = task_row.get("authorization_epoch");
         let auth_circuit_id: String = task_row
             .get::<Option<String>, _>("circuit_id")
             .unwrap_or_else(|| "default".to_string());
@@ -2520,7 +2643,66 @@ impl AppState {
 
         let auth_profile = match auth_profile_str.as_deref() {
             Some("protected_hybrid_pq") => trust_governance::SecurityProfile::ProtectedHybridPq,
-            _ => trust_governance::SecurityProfile::LegacyClassical,
+            Some("legacy_classical") => {
+                if self.protected_mode {
+                    return Ok(ProofVerificationResponse {
+                        valid: false,
+                        task_id: request.task_id,
+                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verification_time_ms: start.elapsed().as_millis() as u64,
+                        error_message: Some(
+                            "LegacyClassical proof verification forbidden in protected deployment mode"
+                                .to_string(),
+                        ),
+                    });
+                }
+                trust_governance::SecurityProfile::LegacyClassical
+            }
+            Some(other) => {
+                return Ok(ProofVerificationResponse {
+                    valid: false,
+                    task_id: request.task_id,
+                    verified_at: chrono::Utc::now().to_rfc3339(),
+                    verification_time_ms: start.elapsed().as_millis() as u64,
+                    error_message: Some(format!("Unknown authorized security_profile '{other}'")),
+                });
+            }
+            None => {
+                if self.protected_mode {
+                    return Ok(ProofVerificationResponse {
+                        valid: false,
+                        task_id: request.task_id,
+                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verification_time_ms: start.elapsed().as_millis() as u64,
+                        error_message: Some(
+                            "Missing authorized_task_contexts metadata in protected deployment mode"
+                                .to_string(),
+                        ),
+                    });
+                }
+                trust_governance::SecurityProfile::LegacyClassical
+            }
+        };
+        let auth_epoch: u64 = match auth_epoch_opt {
+            Some(ep) => u64::try_from(ep).map_err(|_| {
+                ApiError::internal_error("Invalid negative task authorization_epoch")
+            })?,
+            None => {
+                if auth_profile == trust_governance::SecurityProfile::ProtectedHybridPq
+                    || self.protected_mode
+                {
+                    return Ok(ProofVerificationResponse {
+                        valid: false,
+                        task_id: request.task_id,
+                        verified_at: chrono::Utc::now().to_rfc3339(),
+                        verification_time_ms: start.elapsed().as_millis() as u64,
+                        error_message: Some(
+                            "Missing authorization_epoch for protected task".to_string(),
+                        ),
+                    });
+                }
+                1
+            }
         };
 
         // Never derive authoritative circuit selection from the proof submitter.
@@ -2561,7 +2743,7 @@ impl AppState {
                 None
             };
 
-        let current_epoch = self.current_governance_epoch().await.unwrap_or(auth_epoch);
+        let current_epoch = self.current_governance_epoch().await?;
         let proof = ZKProof::new(
             proof.proof_data,
             public_inputs_data.clone(),
@@ -3388,9 +3570,7 @@ impl AppState {
         let wasm_module: Option<String> = task_row.get("wasm_module");
         let task_inputs: serde_json::Value = task_row.get("inputs");
         let auth_profile_str: Option<String> = task_row.get("security_profile");
-        let auth_epoch: u64 = task_row
-            .get::<Option<i64>, _>("authorization_epoch")
-            .unwrap_or(1) as u64;
+        let auth_epoch_opt: Option<i64> = task_row.get("authorization_epoch");
         let auth_circuit_id: String = task_row
             .get::<Option<String>, _>("circuit_id")
             .unwrap_or_else(|| "default".to_string());
@@ -3400,7 +3580,42 @@ impl AppState {
 
         let auth_profile = match auth_profile_str.as_deref() {
             Some("protected_hybrid_pq") => trust_governance::SecurityProfile::ProtectedHybridPq,
-            _ => trust_governance::SecurityProfile::LegacyClassical,
+            Some("legacy_classical") => {
+                if self.protected_mode {
+                    return Err(ApiError::bad_request(
+                        "LegacyClassical task finalization forbidden in protected deployment mode",
+                    ));
+                }
+                trust_governance::SecurityProfile::LegacyClassical
+            }
+            Some(other) => {
+                return Err(ApiError::internal_error(format!(
+                    "Corrupted security_profile '{other}' in authorized_task_contexts"
+                )));
+            }
+            None => {
+                if self.protected_mode {
+                    return Err(ApiError::service_unavailable(
+                        "Missing authorized_task_contexts for task in protected deployment mode",
+                    ));
+                }
+                trust_governance::SecurityProfile::LegacyClassical
+            }
+        };
+        let auth_epoch: u64 = match auth_epoch_opt {
+            Some(ep) => u64::try_from(ep).map_err(|_| {
+                ApiError::internal_error("Invalid negative task authorization_epoch")
+            })?,
+            None => {
+                if auth_profile == trust_governance::SecurityProfile::ProtectedHybridPq
+                    || self.protected_mode
+                {
+                    return Err(ApiError::service_unavailable(
+                        "Missing authorization_epoch for protected task",
+                    ));
+                }
+                1
+            }
         };
 
         // connect_only tasks complete via session lifecycle, not node results.
@@ -3524,51 +3739,52 @@ impl AppState {
             false
         };
 
-        // Verify authenticated WorkerExecutionReceipt when provided or when a governed
-        // TrustRegistry is active on a ProtectedHybridPq task.
-        let verified_receipt: Option<trust_governance::WorkerExecutionReceipt> = if let Some(
-            ref receipt_json,
-        ) =
-            submission.execution_receipt
-        {
-            let receipt: trust_governance::WorkerExecutionReceipt =
-                serde_json::from_value(receipt_json.clone()).map_err(|e| {
-                    ApiError::bad_request(format!("Invalid execution_receipt format: {e}"))
+        // Verify authenticated WorkerExecutionReceipt in read-only mode prior to transactional
+        // DB locks & atomic replay-guard insertion (R2 + R3). ProtectedHybridPq tasks ALWAYS
+        // require both an active governed TrustRegistry and a valid WorkerExecutionReceipt.
+        let verified_receipt: Option<trust_governance::WorkerExecutionReceipt> =
+            if let Some(ref receipt_json) = submission.execution_receipt {
+                let receipt: trust_governance::WorkerExecutionReceipt =
+                    serde_json::from_value(receipt_json.clone()).map_err(|e| {
+                        ApiError::bad_request(format!("Invalid execution_receipt format: {e}"))
+                    })?;
+                let result_digest = trust_governance::canonical_json_digest(&submission.result);
+                let reg_guard = self.trust_registry.read().await;
+                let reg = reg_guard.as_ref().ok_or_else(|| {
+                    ApiError::service_unavailable(
+                        "Mandatory TrustRegistry unavailable for execution_receipt verification",
+                    )
                 })?;
-            let result_digest = trust_governance::canonical_json_digest(&submission.result);
-            let mut reg_guard = self.trust_registry.write().await;
-            let reg = reg_guard.as_mut().ok_or_else(|| {
-                ApiError::bad_request(
-                    "Cannot verify execution_receipt without active TrustRegistry",
-                )
-            })?;
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            receipt
-                .verify_against_context(
-                    &auth_ctx,
-                    &submission.node_id,
-                    &result_digest,
-                    reg,
-                    now_secs,
-                )
-                .map_err(|e| {
-                    ApiError::bad_request(format!(
-                        "WorkerExecutionReceipt verification failed: {e}"
-                    ))
-                })?;
-            Some(receipt)
-        } else if auth_profile == trust_governance::SecurityProfile::ProtectedHybridPq
-            && self.trust_registry.read().await.is_some()
-        {
-            return Err(ApiError::bad_request(
-                    "ProtectedHybridPq task requires authenticated execution_receipt under active TrustRegistry",
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .map_err(|_| ApiError::internal_error("System clock before UNIX_EPOCH"))?;
+                receipt
+                    .verify_against_context_stateless(
+                        &auth_ctx,
+                        &submission.node_id,
+                        &result_digest,
+                        reg,
+                        now_secs,
+                    )
+                    .map_err(|e| {
+                        ApiError::bad_request(format!(
+                            "WorkerExecutionReceipt verification failed: {e}"
+                        ))
+                    })?;
+                Some(receipt)
+            } else if auth_profile == trust_governance::SecurityProfile::ProtectedHybridPq {
+                if self.trust_registry.read().await.is_none() {
+                    return Err(ApiError::service_unavailable(
+                    "Mandatory TrustRegistry unavailable for ProtectedHybridPq task finalization",
                 ));
-        } else {
-            None
-        };
+                }
+                return Err(ApiError::bad_request(
+                    "ProtectedHybridPq task requires authenticated execution_receipt",
+                ));
+            } else {
+                None
+            };
 
         let now = chrono::Utc::now();
         let mut tx = db.begin().await?;
@@ -3619,16 +3835,95 @@ impl AppState {
             )
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some(ep) = db_epoch {
-                if ep as u64 != auth_epoch {
-                    return Err(ApiError::bad_request(format!(
-                        "Task authorization epoch {auth_epoch} superseded by current governance epoch {ep}"
-                    )));
-                }
+            let Some(ep) = db_epoch else {
+                return Err(ApiError::service_unavailable(
+                    "Mandatory governance_state missing during protected completion commit",
+                ));
+            };
+            if ep as u64 != auth_epoch {
+                return Err(ApiError::bad_request(format!(
+                    "Task authorization epoch {auth_epoch} superseded by current governance epoch {ep}"
+                )));
+            }
+
+            let vk_active: Option<bool> = sqlx::query_scalar(
+                r#"
+                SELECT active
+                FROM trusted_verifier_keys
+                WHERE circuit_id = $1 AND vk_fingerprint = $2
+                FOR SHARE
+                "#,
+            )
+            .bind(&auth_circuit_id)
+            .bind(&auth_vk_fp)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if vk_active != Some(true) {
+                return Err(ApiError::bad_request(
+                    "Trusted verification key missing or deactivated prior to completion commit",
+                ));
             }
         }
 
         if let Some(ref rcpt) = verified_receipt {
+            // Re-verify worker credential revocation & epoch validity atomically under FOR SHARE
+            // inside the transaction to close concurrent same-epoch revocation races (R3).
+            let cred_row = sqlx::query(
+                r#"
+                SELECT revoked, valid_from_epoch, valid_until_epoch
+                FROM governance_credentials
+                WHERE key_id = $1
+                FOR SHARE
+                "#,
+            )
+            .bind(&rcpt.signature.signer_key_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(cred_row) = cred_row else {
+                return Err(ApiError::bad_request(format!(
+                    "Worker credential '{}' not found in persisted governance state",
+                    rcpt.signature.signer_key_id
+                )));
+            };
+            let is_revoked: bool = cred_row.get("revoked");
+            let valid_from = cred_row.get::<i64, _>("valid_from_epoch") as u64;
+            let valid_until = cred_row
+                .get::<Option<i64>, _>("valid_until_epoch")
+                .map(|v| v as u64);
+            if is_revoked {
+                return Err(ApiError::bad_request(format!(
+                    "Worker credential '{}' revoked prior to completion commit",
+                    rcpt.signature.signer_key_id
+                )));
+            }
+            if auth_epoch < valid_from || valid_until.is_some_and(|u| auth_epoch > u) {
+                return Err(ApiError::bad_request(format!(
+                    "Worker credential '{}' outside validity window at commit epoch {}",
+                    rcpt.signature.signer_key_id, auth_epoch
+                )));
+            }
+
+            // Atomically claim the receipt's replay-guard tuple inside the completion transaction.
+            let replay_claim = sqlx::query(
+                r#"
+                INSERT INTO governance_replay_guard
+                    (authorization_epoch, signer_key_id, nonce, expires_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (authorization_epoch, signer_key_id, nonce) DO NOTHING
+                "#,
+            )
+            .bind(rcpt.signature.epoch as i64)
+            .bind(&rcpt.signature.signer_key_id)
+            .bind(&rcpt.signature.nonce)
+            .bind(rcpt.signature.expires_at as i64)
+            .execute(&mut *tx)
+            .await?;
+            if replay_claim.rows_affected() != 1 {
+                return Err(ApiError::bad_request(
+                    "Replay detected for WorkerExecutionReceipt nonce",
+                ));
+            }
+
             let rcpt_digest = rcpt.receipt_digest();
             let rcpt_json =
                 serde_json::to_value(rcpt).map_err(|e| ApiError::internal_error(e.to_string()))?;
@@ -3702,11 +3997,14 @@ impl AppState {
 
         tx.commit().await?;
 
-        // Persist updated replay guard entries from TrustRegistry if a receipt was verified.
-        if verified_receipt.is_some() {
-            let reg_clone = self.trust_registry.read().await.clone();
-            if let Some(reg) = reg_clone {
-                self.persist_governance_registry(&reg).await?;
+        // Record committed replay-guard tuple in memory without overwriting concurrent DB state.
+        if let Some(ref rcpt) = verified_receipt {
+            if let Some(reg) = self.trust_registry.write().await.as_mut() {
+                let _ = reg.record_replay_nonce(
+                    rcpt.signature.epoch,
+                    &rcpt.signature.signer_key_id,
+                    &rcpt.signature.nonce,
+                );
             }
         }
 

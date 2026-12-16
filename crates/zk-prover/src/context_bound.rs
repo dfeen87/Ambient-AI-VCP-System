@@ -26,7 +26,7 @@ use ark_ff::{PrimeField, Zero};
 use ark_groth16::{Groth16, Proof, ProvingKey as ArkProvingKey, VerifyingKey as ArkVerifyingKey};
 use ark_r1cs_std::fields::fp::FpVar;
 use ark_r1cs_std::prelude::*;
-use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
+use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_snark::SNARK;
 use ark_std::rand::SeedableRng;
@@ -434,6 +434,14 @@ impl TrustedVerificationKeyStore {
         let fp = verifier.vk_fingerprint().to_string();
         self.keys.insert((circuit_id, fp.clone()), verifier);
         Ok(fp)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
     }
 
     pub fn get(

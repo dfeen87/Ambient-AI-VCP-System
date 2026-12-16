@@ -325,3 +325,107 @@ fn bounded_deadline_reassignment_respects_capacity_edf_bounds_and_heterogeneity(
             )
     }));
 }
+
+#[test]
+fn phase4c_hardening_nan_worker_metrics_rejected_and_duplicate_task_context_blocked() {
+    let policy = ReassignmentPolicy::default();
+    let mut workers = vec![
+        WorkerCapacitySnapshot {
+            node_id: "node-nan-health".into(),
+            available_compute_mb: 1024,
+            queued_exec_ms: 0,
+            estimated_latency_ms: 5.0,
+            health_score: f64::NAN,
+            bandwidth_mbps: 100.0,
+            available: true,
+        },
+        WorkerCapacitySnapshot {
+            node_id: "node-neg-lat".into(),
+            available_compute_mb: 1024,
+            queued_exec_ms: 0,
+            estimated_latency_ms: -1.0,
+            health_score: 0.99,
+            bandwidth_mbps: 100.0,
+            available: true,
+        },
+        WorkerCapacitySnapshot {
+            node_id: "node-valid".into(),
+            available_compute_mb: 512,
+            queued_exec_ms: 0,
+            estimated_latency_ms: 20.0,
+            health_score: 0.9,
+            bandwidth_mbps: 50.0,
+            available: true,
+        },
+    ];
+    let tasks = vec![ReassignableTask {
+        task_id: "t-nan-guard".into(),
+        required_compute_mb: 256,
+        estimated_exec_ms: 25,
+        deadline_ms: 1200,
+        prior_node_id: None,
+        reassignment_count: 0,
+        schedulability_class: WorkloadSchedulabilityClass::UnitCapacityPreemptive,
+    }];
+    let report = BoundedDeadlineReassigner::plan_reassignment(
+        &tasks,
+        &mut workers,
+        &HashSet::new(),
+        1000,
+        &policy,
+    );
+    assert_eq!(report.assigned.len(), 1);
+    assert_eq!(report.assigned[0].target_node_id, "node-valid");
+
+    // Duplicate task.id authorization must fail closed (cannot overwrite context).
+    let root_kp = kp(31, 32);
+    let coord_kp = kp(33, 34);
+    let mut reg = TrustRegistry::new(1, "root-1", root_kp.public_key(), "root-d").unwrap();
+    let enroll = CredentialEnrollment {
+        key_id: "coord-1".into(),
+        role: AuthorityRole::TaskCoordinator,
+        permissions: max_permissions_for_role(AuthorityRole::TaskCoordinator),
+        public_key: coord_kp.public_key(),
+        trust_root_id: "coord-d".into(),
+        valid_from_epoch: 1,
+        valid_until_epoch: None,
+    };
+    let root_auth = root_kp
+        .sign_protected(
+            "root-1",
+            1,
+            "admit-c",
+            10_000,
+            &enroll.canonical_payload("admit_credential", None),
+        )
+        .unwrap();
+    reg.admit_credential(enroll, &root_auth, 100).unwrap();
+
+    let (_pk, vk, vk_fp) = insecure_test_setup_with_seed(0x4C01);
+    let mut coord = MeshCoordinator::new("c-dup".into(), TaskAssignmentStrategy::Weighted)
+        .with_trusted_vk(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, &vk)
+        .unwrap();
+    let task = Task {
+        id: "t-dup".into(),
+        wasm_call: WasmCall {
+            module_path: "wasm-modules/sample.wasm".into(),
+            function_name: "run".into(),
+            inputs: vec![1, 2],
+        },
+        requirements: TaskRequirements::default(),
+        reward_amount: 1.0,
+    };
+    let p1 = MeshCoordinator::canonical_task_authorization_payload(&task, "p1", 1, &vk_fp);
+    let a1 = coord_kp
+        .sign_protected("coord-1", 1, "a1", 10_000, &p1)
+        .unwrap();
+    coord
+        .authorize_protected_task(&task, "p1", 1, &vk_fp, &a1, &mut reg, 100)
+        .unwrap();
+    let a2 = coord_kp
+        .sign_protected("coord-1", 1, "a2", 10_000, &p1)
+        .unwrap();
+    assert!(coord
+        .authorize_protected_task(&task, "p1", 1, &vk_fp, &a2, &mut reg, 101)
+        .is_err());
+}

@@ -90,11 +90,19 @@ impl IpCidr {
                 let mask = ipv4_mask(self.prefix_len);
                 (u32::from(net) & mask) == (u32::from(target) & mask)
             }
+            (IpAddr::V4(net), IpAddr::V6(target)) => {
+                if let Some(v4_mapped) = target.to_ipv4_mapped() {
+                    let mask = ipv4_mask(self.prefix_len);
+                    (u32::from(net) & mask) == (u32::from(v4_mapped) & mask)
+                } else {
+                    false
+                }
+            }
             (IpAddr::V6(net), IpAddr::V6(target)) => {
                 let mask = ipv6_mask(self.prefix_len);
                 (u128::from(net) & mask) == (u128::from(target) & mask)
             }
-            _ => false,
+            (IpAddr::V6(_), IpAddr::V4(_)) => false,
         }
     }
 

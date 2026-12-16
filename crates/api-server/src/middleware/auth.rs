@@ -5,6 +5,7 @@
 
 use crate::auth::{hash_api_key, Claims};
 use crate::error::ApiError;
+use crate::sqlx::{self, Row};
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -12,7 +13,6 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use sqlx::Row;
 use std::sync::Arc;
 use tracing::{debug, warn};
 

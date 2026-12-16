@@ -4,7 +4,8 @@
 #[cfg(feature = "observability")]
 use ambient_node::LocalObservabilityServer;
 use ambient_node::{
-    AmbientNode, DataPlaneGateway, GatewayConfig, NodeId, SafetyPolicy, TelemetrySample,
+    AmbientNode, DataPlaneGateway, GatewayConfig, HttpConnectProxy, HttpConnectProxyConfig, NodeId,
+    PersistentOfflineGovernanceStore, SafetyPolicy, TelemetrySample,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -56,9 +57,25 @@ enum Commands {
         #[arg(long, default_value = "0.0.0.0:7000")]
         listen: String,
 
-        /// JSON file containing active gateway sessions
+        /// JSON file containing active gateway sessions (legacy compatibility mode only)
         #[arg(long)]
-        sessions_file: PathBuf,
+        sessions_file: Option<PathBuf>,
+
+        /// Enforce ProtectedHybridPq mode using a persisted governed TrustRegistry
+        #[arg(long)]
+        protected: bool,
+
+        /// Directory containing PersistentOfflineGovernanceStore state (required in --protected mode)
+        #[arg(long)]
+        governance_dir: Option<PathBuf>,
+
+        /// Authoritative gateway identity for protected lease audience validation
+        #[arg(long, default_value = "gateway-1")]
+        gateway_id: String,
+
+        /// Optional listen address for protected HTTP CONNECT proxy entrypoint
+        #[arg(long)]
+        proxy_listen: Option<String>,
 
         /// Upstream connect timeout in seconds
         #[arg(long, default_value_t = 5)]
@@ -111,12 +128,24 @@ async fn main() -> Result<()> {
         Commands::Gateway {
             listen,
             sessions_file,
+            protected,
+            governance_dir,
+            gateway_id,
+            proxy_listen,
             connect_timeout_seconds,
             idle_timeout_seconds,
         } => {
+            let env_protected = std::env::var("AMBIENT_PROTECTED_MODE")
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
             run_gateway(
                 listen,
                 sessions_file,
+                protected || env_protected,
+                governance_dir,
+                gateway_id,
+                proxy_listen,
                 connect_timeout_seconds,
                 idle_timeout_seconds,
             )
@@ -221,24 +250,112 @@ async fn run_node(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn initialize_gateway_components(
+    listen: String,
+    sessions_file: Option<PathBuf>,
+    protected: bool,
+    governance_dir: Option<PathBuf>,
+    gateway_id: String,
+    proxy_listen: Option<String>,
+    connect_timeout_seconds: u64,
+    idle_timeout_seconds: u64,
+    now_epoch_secs: u64,
+) -> Result<(DataPlaneGateway, Option<HttpConnectProxy>)> {
+    let gw_config = GatewayConfig {
+        listen_addr: listen,
+        connect_timeout_seconds,
+        idle_timeout_seconds,
+    };
+
+    if protected {
+        if sessions_file.is_some() {
+            tracing::warn!(
+                "Ignoring --sessions-file in --protected mode; legacy bearer sessions are forbidden"
+            );
+        }
+        let dir = governance_dir.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Protected gateway startup rejected: --governance-dir is required and legacy fallback is forbidden"
+            )
+        })?;
+        let store = PersistentOfflineGovernanceStore::new(dir);
+        let cache = store
+            .load_protected_cache(now_epoch_secs)
+            .map_err(|e| anyhow::anyhow!("Protected governance load failed (fail-closed): {e}"))?;
+        let trust_registry = cache.trust_registry.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Protected gateway startup rejected: persisted bundle has no active TrustRegistry"
+            )
+        })?;
+        let shared_registry = Arc::new(tokio::sync::RwLock::new(trust_registry));
+        let gateway = DataPlaneGateway::new_protected(
+            gw_config,
+            gateway_id.clone(),
+            Arc::clone(&shared_registry),
+        );
+        let proxy = proxy_listen.map(|addr| {
+            HttpConnectProxy::new_protected(
+                HttpConnectProxyConfig {
+                    listen_addr: addr,
+                    session_token: String::new(),
+                    enabled: true,
+                    connect_timeout_secs: connect_timeout_seconds,
+                    idle_timeout_secs: idle_timeout_seconds,
+                },
+                format!("{gateway_id}-proxy"),
+                shared_registry,
+            )
+        });
+        return Ok((gateway, proxy));
+    }
+
+    if proxy_listen.is_some() {
+        anyhow::bail!("--proxy-listen requires --protected mode with persisted governance state");
+    }
+
+    let sessions = sessions_file.ok_or_else(|| {
+        anyhow::anyhow!("Legacy gateway startup requires --sessions-file or --protected")
+    })?;
+    let gateway = DataPlaneGateway::from_sessions_file(gw_config, sessions).await?;
+    Ok((gateway, None))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_gateway(
     listen: String,
-    sessions_file: PathBuf,
+    sessions_file: Option<PathBuf>,
+    protected: bool,
+    governance_dir: Option<PathBuf>,
+    gateway_id: String,
+    proxy_listen: Option<String>,
     connect_timeout_seconds: u64,
     idle_timeout_seconds: u64,
 ) -> Result<()> {
-    info!("Starting data-plane gateway on {}", listen);
-
-    let gateway = DataPlaneGateway::from_sessions_file(
-        GatewayConfig {
-            listen_addr: listen,
-            connect_timeout_seconds,
-            idle_timeout_seconds,
-        },
+    let now_epoch_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let (gateway, proxy) = initialize_gateway_components(
+        listen.clone(),
         sessions_file,
+        protected,
+        governance_dir,
+        gateway_id,
+        proxy_listen,
+        connect_timeout_seconds,
+        idle_timeout_seconds,
+        now_epoch_secs,
     )
     .await?;
 
+    info!(
+        listen = %listen,
+        mode = ?gateway.security_mode(),
+        "Starting data-plane gateway"
+    );
+
+    if let Some(proxy_srv) = proxy {
+        tokio::try_join!(gateway.run(), proxy_srv.run())?;
+        return Ok(());
+    }
     gateway.run().await
 }
 
@@ -293,4 +410,85 @@ async fn run_health_check() -> Result<()> {
 
     info!("All systems operational!");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ambient_node::GatewaySecurityMode;
+    use trust_governance::{HybridKeyPair, TrustRegistry};
+
+    #[tokio::test]
+    async fn protected_cli_gateway_rejects_missing_or_corrupt_governance_and_initializes_protected_mode(
+    ) {
+        // 1. Protected mode without --governance-dir must fail closed (never fall back to legacy sessions_file).
+        let legacy_path =
+            std::env::temp_dir().join(format!("cli_legacy_{}.json", std::process::id()));
+        let missing_gov = initialize_gateway_components(
+            "127.0.0.1:0".into(),
+            Some(legacy_path),
+            true,
+            None,
+            "gw-cli-test".into(),
+            None,
+            5,
+            60,
+            200,
+        )
+        .await;
+        assert!(missing_gov.is_err());
+
+        // 2. Protected mode pointing at empty/absent governance directory must fail closed.
+        let empty_dir = std::env::temp_dir().join(format!("cli_empty_gov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let corrupt_gov = initialize_gateway_components(
+            "127.0.0.1:0".into(),
+            None,
+            true,
+            Some(empty_dir.clone()),
+            "gw-cli-test".into(),
+            None,
+            5,
+            60,
+            200,
+        )
+        .await;
+        assert!(corrupt_gov.is_err());
+
+        // 3. Valid PersistentOfflineGovernanceStore initializes DataPlaneGateway + HttpConnectProxy in ProtectedHybridPq.
+        let root_kp = HybridKeyPair::from_independent_seeds([81u8; 32], [82u8; 32]).unwrap();
+        let reg = TrustRegistry::new(1, "root-cli", root_kp.public_key(), "cli-root").unwrap();
+        let mut cache = ambient_node::LocalPolicyCache::new_protected(reg);
+        let pol = ambient_node::EgressPolicy {
+            id: "pol-cli".into(),
+            allowed_destinations: vec!["https://api.example.com".into()],
+        };
+        cache.upsert_egress_policy(pol).unwrap();
+        let store = PersistentOfflineGovernanceStore::new(&empty_dir);
+        store
+            .save_cache(&cache, "root-cli", "save-cli-1", 10_000, &root_kp)
+            .unwrap();
+
+        let (gw, proxy) = initialize_gateway_components(
+            "127.0.0.1:0".into(),
+            None,
+            true,
+            Some(empty_dir.clone()),
+            "gw-cli-test".into(),
+            Some("127.0.0.1:0".into()),
+            5,
+            60,
+            200,
+        )
+        .await
+        .expect("valid persisted governance initializes protected gateway & proxy");
+        assert_eq!(gw.security_mode(), GatewaySecurityMode::ProtectedHybridPq);
+        assert_eq!(
+            proxy.expect("proxy enabled").security_mode(),
+            GatewaySecurityMode::ProtectedHybridPq
+        );
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
 }

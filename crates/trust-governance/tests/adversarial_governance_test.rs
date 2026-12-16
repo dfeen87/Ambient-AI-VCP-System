@@ -538,3 +538,136 @@ fn expired_and_cross_epoch_replay_rejected() {
         })
     );
 }
+
+#[test]
+fn phase4c_hardening_quorum_dependency_cut_and_credential_bounds() {
+    use std::collections::HashSet;
+
+    // 1. TrustRegistry rejects epoch 0 and invalid credential bounds / double revocation.
+    let root_kp = kp(71, 72);
+    assert!(matches!(
+        TrustRegistry::new(0, "root-1", root_kp.public_key(), "root-domain").unwrap_err(),
+        GovernanceError::InvalidConfiguration(_)
+    ));
+    let mut reg = TrustRegistry::new(1, "root-1", root_kp.public_key(), "root-domain").unwrap();
+
+    let sess_kp = kp(73, 74);
+    let bad_interval = CredentialEnrollment {
+        key_id: "sess-bad".into(),
+        role: AuthorityRole::SessionAuthority,
+        permissions: max_permissions_for_role(AuthorityRole::SessionAuthority),
+        public_key: sess_kp.public_key(),
+        trust_root_id: "sess-domain".into(),
+        valid_from_epoch: 5,
+        valid_until_epoch: Some(2),
+    };
+    let bad_sig = root_kp
+        .sign_protected(
+            "root-1",
+            1,
+            "admit-bad",
+            500,
+            &bad_interval.canonical_payload("admit_credential", None),
+        )
+        .unwrap();
+    assert!(matches!(
+        reg.admit_credential(bad_interval, &bad_sig, 100)
+            .unwrap_err(),
+        GovernanceError::InvalidConfiguration(_)
+    ));
+
+    // Admit valid credential, revoke once, second revoke rejected cleanly.
+    let ok_enroll = CredentialEnrollment {
+        key_id: "sess-ok".into(),
+        role: AuthorityRole::SessionAuthority,
+        permissions: max_permissions_for_role(AuthorityRole::SessionAuthority),
+        public_key: sess_kp.public_key(),
+        trust_root_id: "sess-domain".into(),
+        valid_from_epoch: 1,
+        valid_until_epoch: None,
+    };
+    let ok_sig = root_kp
+        .sign_protected(
+            "root-1",
+            1,
+            "admit-ok",
+            500,
+            &ok_enroll.canonical_payload("admit_credential", None),
+        )
+        .unwrap();
+    reg.admit_credential(ok_enroll, &ok_sig, 100).unwrap();
+
+    let rev_payload = trust_governance::canonical_revoke_credential_payload("sess-ok", 1);
+    let rev_sig1 = root_kp
+        .sign_protected("root-1", 1, "rev-1", 500, &rev_payload)
+        .unwrap();
+    reg.revoke_credential("sess-ok", &rev_sig1, 110).unwrap();
+    let rev_sig2 = root_kp
+        .sign_protected("root-1", 1, "rev-2", 500, &rev_payload)
+        .unwrap();
+    assert_eq!(
+        reg.revoke_credential("sess-ok", &rev_sig2, 111)
+            .unwrap_err(),
+        GovernanceError::CredentialRevoked("sess-ok".into())
+    );
+
+    // 2. Quorum with dependencies recomputes q_star when effective_c > c remains feasible!
+    // n=10, c=1, f=1 => nominal q* = 8, but 1 compromised root hits 2 members -> effective_c = 2:
+    // 3(2) + 2(1) = 8 < 10 still feasible, so q* MUST drop to 10 - 2 - 1 = 7!
+    let mut dg = DependencyGraph::new();
+    dg.add_dependency("m1-r", "shared-kms");
+    dg.add_dependency("m2-r", "shared-kms");
+    let res = evaluate_quorum_with_dependencies(
+        ByzantineQuorumParams { n: 10, c: 1, f: 1 },
+        &[
+            ("m1", "m1-r"),
+            ("m2", "m2-r"),
+            ("m3", "r3"),
+            ("m4", "r4"),
+            ("m5", "r5"),
+            ("m6", "r6"),
+            ("m7", "r7"),
+            ("m8", "r8"),
+            ("m9", "r9"),
+            ("m10", "r10"),
+        ],
+        &["shared-kms"],
+        &dg,
+    )
+    .unwrap();
+    assert_eq!(res.c, 2);
+    assert_eq!(res.q_star, 7);
+    assert_eq!(res.guaranteed_honest_intersection_margin, 2);
+
+    // Mismatched member_roots length or duplicate member_id rejected.
+    assert!(matches!(
+        evaluate_quorum_with_dependencies(
+            ByzantineQuorumParams { n: 4, c: 1, f: 0 },
+            &[("m1", "r1"), ("m2", "r2")],
+            &[],
+            &dg,
+        )
+        .unwrap_err(),
+        GovernanceError::InvalidConfiguration(_)
+    ));
+
+    // 3. Exact minimum initiating-root cut matches CRV-DEF-003.
+    let mut cut_graph = DependencyGraph::new();
+    cut_graph.add_dependency("ed-signer", "hsm-shared");
+    cut_graph.add_dependency("pq-signer", "hsm-shared");
+    let (cost_shared, witness_shared) = cut_graph
+        .minimum_initiating_root_cut(&[&["ed-signer", "pq-signer"]], &HashSet::new(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cost_shared, 1);
+    assert!(witness_shared.contains("hsm-shared"));
+
+    let mut disj_graph = DependencyGraph::new();
+    disj_graph.add_dependency("ed-signer", "hsm-a");
+    disj_graph.add_dependency("pq-signer", "hsm-b");
+    let (cost_disj, _) = disj_graph
+        .minimum_initiating_root_cut(&[&["ed-signer", "pq-signer"]], &HashSet::new(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cost_disj, 2);
+}

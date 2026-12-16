@@ -14,12 +14,18 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{watch, RwLock},
 };
 use tracing::{debug, info, warn};
-use trust_governance::{sha3_256_bytes, HybridSignatureBundle, TrustRegistry};
+use trust_governance::{
+    sha3_256_bytes, CredentialEnrollment, HybridSignatureBundle, TrustRegistry,
+};
+
+const MAX_GATEWAY_HANDSHAKE_BYTES: u64 = 16 * 1024;
+const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
+const MAX_CONNECT_HEADER_COUNT: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GatewaySecurityMode {
@@ -96,6 +102,24 @@ impl ProtectedSessionStore {
         if session.channel_token.is_empty() {
             anyhow::bail!("protected gateway session requires non-empty bound channel token");
         }
+        if session.lease.claims.session_id.is_empty()
+            || session.lease.claims.max_duration_secs == 0
+            || session.lease.claims.max_bandwidth_mbps == 0
+            || session.lease.claims.allowed_protocols.is_empty()
+            || session.lease.claims.expires_at <= session.lease.claims.issued_at
+            || session.lease.claims.offline_freshness_deadline <= session.lease.claims.issued_at
+        {
+            anyhow::bail!("malformed protected gateway session lease bounds");
+        }
+        {
+            let map = self.sessions.read().await;
+            if map.contains_key(&session.lease.claims.session_id) {
+                anyhow::bail!(
+                    "protected session '{}' is already active",
+                    session.lease.claims.session_id
+                );
+            }
+        }
         if session.lease.claims.audience != self.gateway_id {
             anyhow::bail!(
                 "protected lease audience '{}' does not match gateway '{}'",
@@ -165,6 +189,36 @@ impl ProtectedSessionStore {
         Ok(terminated)
     }
 
+    async fn replace_credential(
+        &self,
+        old_key_id: &str,
+        new_proposal: CredentialEnrollment,
+        governance_auth: &HybridSignatureBundle,
+        now_epoch_secs: u64,
+    ) -> Result<usize> {
+        {
+            let mut registry = self.trust_registry.write().await;
+            registry.replace_credential(
+                old_key_id,
+                new_proposal,
+                governance_auth,
+                now_epoch_secs,
+            )?;
+        }
+
+        let mut map = self.sessions.write().await;
+        let mut terminated = 0usize;
+        map.retain(|_sid, entry| {
+            let match_key = entry.lease.signature.signer_key_id == old_key_id;
+            if match_key {
+                let _ = entry.active_tx.send(false);
+                terminated += 1;
+            }
+            !match_key
+        });
+        Ok(terminated)
+    }
+
     async fn advance_epoch(
         &self,
         new_epoch: u64,
@@ -215,6 +269,13 @@ impl ProtectedSessionStore {
         let remaining_ttl = validate_protected_entry_live(&entry, &self.trust_registry, now)
             .await
             .map_err(|e| ProtectedRejection::Auth(e.to_string()))?;
+
+        if !entry.lease.claims.allowed_protocols.contains(&protocol) {
+            return Err(ProtectedRejection::Policy(format!(
+                "protocol {:?} not permitted by protected session lease",
+                protocol
+            )));
+        }
 
         let parsed = entry
             .structured_policy
@@ -376,6 +437,24 @@ impl DataPlaneGateway {
             .await
     }
 
+    /// Replace a signing credential under governance authorization and immediately terminate
+    /// all active protected relay streams authorized by the retired credential.
+    pub async fn replace_credential(
+        &self,
+        old_key_id: &str,
+        new_proposal: CredentialEnrollment,
+        governance_auth: &HybridSignatureBundle,
+        now_epoch_secs: u64,
+    ) -> Result<usize> {
+        let store = self
+            .protected_store
+            .as_ref()
+            .context("gateway is not configured for ProtectedHybridPq mode")?;
+        store
+            .replace_credential(old_key_id, new_proposal, governance_auth, now_epoch_secs)
+            .await
+    }
+
     /// Advance the gateway's authorization epoch under governance and immediately terminate
     /// all active streams from prior epochs.
     pub async fn advance_epoch(
@@ -422,10 +501,18 @@ impl DataPlaneGateway {
         let mut reader = BufReader::new(&mut stream);
         let mut handshake_line = String::new();
 
-        tokio::time::timeout(idle_timeout, reader.read_line(&mut handshake_line))
-            .await
-            .context("handshake timeout")?
-            .context("failed to read handshake")?;
+        let bytes_read = tokio::time::timeout(
+            idle_timeout,
+            (&mut reader)
+                .take(MAX_GATEWAY_HANDSHAKE_BYTES + 1)
+                .read_line(&mut handshake_line),
+        )
+        .await
+        .context("handshake timeout")?
+        .context("failed to read handshake")?;
+        if bytes_read as u64 > MAX_GATEWAY_HANDSHAKE_BYTES || !handshake_line.ends_with('\n') {
+            anyhow::bail!("gateway handshake exceeded maximum allowed size or missing newline");
+        }
 
         let handshake: HandshakeRequest =
             serde_json::from_str(handshake_line.trim()).context("invalid handshake JSON")?;
@@ -892,6 +979,22 @@ impl HttpConnectProxy {
             .await
     }
 
+    pub async fn replace_credential(
+        &self,
+        old_key_id: &str,
+        new_proposal: CredentialEnrollment,
+        governance_auth: &HybridSignatureBundle,
+        now_epoch_secs: u64,
+    ) -> Result<usize> {
+        let store = self
+            .protected_store
+            .as_ref()
+            .context("HTTP CONNECT proxy is not configured for ProtectedHybridPq mode")?;
+        store
+            .replace_credential(old_key_id, new_proposal, governance_auth, now_epoch_secs)
+            .await
+    }
+
     pub async fn advance_epoch(
         &self,
         new_epoch: u64,
@@ -982,7 +1085,14 @@ async fn handle_connect_proxy(
 
     // Read the HTTP request line, e.g. "CONNECT api.example.com:443 HTTP/1.1\r\n"
     let mut request_line = String::new();
-    match tokio::time::timeout(idle_timeout, reader.read_line(&mut request_line)).await {
+    match tokio::time::timeout(
+        idle_timeout,
+        (&mut reader)
+            .take((MAX_CONNECT_HEADER_BYTES + 1) as u64)
+            .read_line(&mut request_line),
+    )
+    .await
+    {
         Err(_) => {
             debug!("HTTP CONNECT request line timed out; closing connection");
             return Ok(());
@@ -992,6 +1102,14 @@ async fn handle_connect_proxy(
             return Ok(());
         }
         Ok(Ok(0)) => return Ok(()), // EOF before any data
+        Ok(Ok(n)) if n > MAX_CONNECT_HEADER_BYTES => {
+            write_half
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        }
         Ok(Ok(_)) => {}
     }
 
@@ -1021,16 +1139,41 @@ async fn handle_connect_proxy(
     // Drain remaining request headers; capture Proxy-Authorization and optional X-Ambient-Session-Id.
     let mut proxy_auth: Option<String> = None;
     let mut header_session_id: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
+        if header_count >= MAX_CONNECT_HEADER_COUNT {
+            write_half
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        }
         let mut header = String::new();
-        match tokio::time::timeout(idle_timeout, reader.read_line(&mut header)).await {
+        match tokio::time::timeout(
+            idle_timeout,
+            (&mut reader)
+                .take((MAX_CONNECT_HEADER_BYTES + 1) as u64)
+                .read_line(&mut header),
+        )
+        .await
+        {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Err(e)) => {
                 debug!("HTTP CONNECT header drain error: {e}");
                 break;
             }
+            Ok(Ok(n)) if n > MAX_CONNECT_HEADER_BYTES => {
+                write_half
+                    .write_all(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
             Ok(Ok(_)) if header == "\r\n" || header == "\n" => break,
             Ok(Ok(_)) => {
+                header_count += 1;
                 if let Some(val) = parse_header_ci(&header, "proxy-authorization") {
                     proxy_auth = Some(val.to_string());
                 } else if let Some(val) = parse_header_ci(&header, "x-ambient-session-id") {

@@ -1,12 +1,12 @@
 // Copyright (c) Don Michael Feeney Jr.
 // Licensed under the MIT License.
 
-use anyhow::{Context, Result};
 /// Database module for PostgreSQL persistence
 ///
 /// This module provides a connection pool and database operations
 /// for the Ambient AI VCP system. It uses sqlx for async database access.
-use sqlx::{postgres::PgPoolOptions, Executor, PgPool};
+use crate::sqlx::{postgres::PgPoolOptions, Executor, PgPool};
+use anyhow::{Context, Result};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -73,7 +73,8 @@ fn resolve_database_url() -> Option<String> {
             continue;
         }
 
-        let Ok(connect_options) = sqlx::postgres::PgConnectOptions::from_str(&candidate) else {
+        let Ok(connect_options) = crate::sqlx::postgres::PgConnectOptions::from_str(&candidate)
+        else {
             tracing::warn!(
                 env_key = %key,
                 "Ignoring configured database URL because it is not a valid PostgreSQL connection string"
@@ -125,6 +126,30 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool> {
     Ok(pool)
 }
 
+/// Resolve the PostgreSQL migrations directory across workspace, crate, and container layouts.
+pub fn resolve_migrations_dir() -> Result<std::path::PathBuf> {
+    let candidates = [
+        std::path::Path::new("./migrations"),
+        std::path::Path::new("./crates/api-server/migrations"),
+        std::path::Path::new("/app/migrations"),
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")),
+    ];
+    for candidate in candidates {
+        if candidate.is_dir() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    anyhow::bail!("Could not locate PostgreSQL migrations directory");
+}
+
+/// Build a runtime [`sqlx_core::migrate::Migrator`] for PostgreSQL migrations.
+pub async fn migrator() -> Result<crate::sqlx::migrate::Migrator> {
+    let dir = resolve_migrations_dir()?;
+    crate::sqlx::migrate::Migrator::new(dir.as_path())
+        .await
+        .context("Failed to load database migrations")
+}
+
 /// Run database migrations
 ///
 /// This applies any pending database migrations to ensure the schema
@@ -136,7 +161,8 @@ pub async fn run_migrations(pool: &PgPool) -> Result<()> {
         .await
         .context("Failed to ensure pgcrypto extension exists")?;
 
-    sqlx::migrate!("./migrations")
+    migrator()
+        .await?
         .run(pool)
         .await
         .context("Failed to run database migrations")?;
@@ -150,7 +176,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<()> {
 ///
 /// Verifies that the database is accessible and responding
 pub async fn health_check(pool: &PgPool) -> Result<()> {
-    sqlx::query("SELECT 1")
+    crate::sqlx::query("SELECT 1")
         .execute(pool)
         .await
         .context("Database health check failed")?;

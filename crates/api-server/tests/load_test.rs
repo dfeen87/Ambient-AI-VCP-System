@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use api_server::models::*;
+use api_server::sqlx::{self, PgPool};
 use api_server::state::{build_api_task_context, AppState};
 use base64::Engine;
-use sqlx::PgPool;
 use std::sync::Arc;
 use trust_governance::{
     max_permissions_for_role, AuthorityRole, CredentialEnrollment, HybridKeyPair, SecurityProfile,
@@ -40,7 +40,9 @@ async fn concurrent_protected_submissions_and_registrations_preserve_db_invarian
     let pool = PgPool::connect(&db_url)
         .await
         .expect("connect to PostgreSQL for load_test");
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("apply migrations for load_test");

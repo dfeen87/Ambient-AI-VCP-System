@@ -103,6 +103,14 @@ pub fn egress_policy_to_structured(
     let mut rules = Vec::new();
     for raw in &policy.allowed_destinations {
         let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_whitespace)
+            || trimmed.contains('@')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
+            return Err("malformed or ambiguous destination rule in egress policy");
+        }
         if let Ok(cidr) = IpCidr::parse(trimmed) {
             rules.push(EgressRule::IpCidr {
                 cidr,
@@ -126,7 +134,10 @@ pub fn egress_policy_to_structured(
                 Protocol::Http
             };
             let host_part = rest.split('/').next().unwrap_or("");
-            if host_part.starts_with("*.") {
+            if let Some(wildcard_domain) = host_part.strip_prefix("*.") {
+                if crate::policy_enforcement::normalize_domain(wildcard_domain).is_none() {
+                    return Err("malformed wildcard domain in egress policy");
+                }
                 rules.push(EgressRule::DomainBoundary {
                     pattern: host_part.to_string(),
                     ports: vec![default_port],
@@ -143,7 +154,10 @@ pub fn egress_policy_to_structured(
             }
             continue;
         }
-        if trimmed.starts_with("*.") {
+        if let Some(wildcard_domain) = trimmed.strip_prefix("*.") {
+            if crate::policy_enforcement::normalize_domain(wildcard_domain).is_none() {
+                return Err("malformed wildcard domain in egress policy");
+            }
             rules.push(EgressRule::DomainBoundary {
                 pattern: trimmed.to_string(),
                 ports: vec![],
@@ -736,6 +750,18 @@ impl LocalSessionManager {
         if self.cache.security_profile != SecurityProfile::ProtectedHybridPq {
             return Err("protected session requires ProtectedHybridPq security profile");
         }
+        if lease.claims.session_id.is_empty()
+            || lease.claims.max_duration_secs == 0
+            || lease.claims.max_bandwidth_mbps == 0
+            || lease.claims.allowed_protocols.is_empty()
+            || lease.claims.expires_at <= lease.claims.issued_at
+            || lease.claims.offline_freshness_deadline <= lease.claims.issued_at
+        {
+            return Err("malformed protected session lease bounds");
+        }
+        if self.sessions.contains_key(&lease.claims.session_id) {
+            return Err("protected session_id already active");
+        }
 
         if let Some(local_id) = &self.node_identity {
             if &lease.claims.audience != local_id {
@@ -1076,6 +1102,12 @@ impl LocalSessionManager {
             return Ok(Vec::new());
         }
 
+        if !self.audit_queue.verify_chain()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "audit queue hash chain verification failed before reconciliation",
+            ));
+        }
         let records = self.audit_queue.read_all()?;
         self.audit_queue.clear()?;
         Ok(records)
@@ -1557,6 +1589,8 @@ struct PersistedOfflineBundle {
     egress_policies: Vec<EgressPolicy>,
     structured_policies: Vec<StructuredEgressPolicy>,
     applied_sync_digests: Vec<(u64, String, [u8; 32])>,
+    bundle_sha3_256: [u8; 32],
+    bundle_signature: HybridSignatureBundle,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1574,6 +1608,38 @@ impl PersistentOfflineGovernanceStore {
         }
     }
 
+    fn compute_bundle_digest(
+        snapshot_sha3_256: &[u8; 32],
+        egress_policies: &[EgressPolicy],
+        structured_policies: &[StructuredEgressPolicy],
+        applied_sync_digests: &[(u64, String, [u8; 32])],
+    ) -> [u8; 32] {
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-OFFLINE-BUNDLE-V1");
+        enc.push_bytes(snapshot_sha3_256);
+        let ep_bytes = serde_json::to_vec(egress_policies)
+            .expect("egress_policies serialization must succeed");
+        enc.push_bytes(&ep_bytes);
+        let sp_bytes = serde_json::to_vec(structured_policies)
+            .expect("structured_policies serialization must succeed");
+        enc.push_bytes(&sp_bytes);
+        let sync_bytes = serde_json::to_vec(applied_sync_digests)
+            .expect("applied_sync_digests serialization must succeed");
+        enc.push_bytes(&sync_bytes);
+        enc.sha3_256()
+    }
+
+    fn bundle_signature_payload(
+        epoch: u64,
+        checkpoint_seq: u64,
+        bundle_sha3_256: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-OFFLINE-BUNDLE-SIG-V1");
+        enc.push_u64(epoch);
+        enc.push_u64(checkpoint_seq);
+        enc.push_bytes(bundle_sha3_256);
+        enc.finish()
+    }
+
     pub fn save_cache(
         &self,
         cache: &LocalPolicyCache,
@@ -1586,6 +1652,28 @@ impl PersistentOfflineGovernanceStore {
             .trust_registry
             .as_ref()
             .ok_or_else(|| GovernanceError::UnknownCredential("missing trust_registry".into()))?;
+
+        if self.hwm_path.exists() {
+            let raw = fs::read(&self.hwm_path).map_err(|_| {
+                GovernanceError::InvalidConfiguration(
+                    "failed to read existing governance HWM".into(),
+                )
+            })?;
+            let existing_hwm: GovernanceHighWaterMark =
+                serde_json::from_slice(&raw).map_err(|_| {
+                    GovernanceError::InvalidConfiguration("corrupt existing governance HWM".into())
+                })?;
+            if registry.current_epoch() < existing_hwm.min_epoch
+                || (registry.current_epoch() == existing_hwm.min_epoch
+                    && registry.checkpoint_seq() < existing_hwm.min_checkpoint_seq)
+            {
+                return Err(GovernanceError::NonMonotonicEpoch {
+                    current: existing_hwm.min_epoch,
+                    requested: registry.current_epoch(),
+                });
+            }
+        }
+
         let authenticated_snapshot = AuthenticatedGovernanceSnapshot::seal(
             registry,
             authority_key_id,
@@ -1600,11 +1688,32 @@ impl PersistentOfflineGovernanceStore {
         let mut applied_sync_digests: Vec<_> = cache.applied_sync_digests.iter().cloned().collect();
         applied_sync_digests.sort();
 
+        let bundle_sha3_256 = Self::compute_bundle_digest(
+            &authenticated_snapshot.snapshot_sha3_256,
+            &egress_policies,
+            &structured_policies,
+            &applied_sync_digests,
+        );
+        let sig_payload = Self::bundle_signature_payload(
+            authenticated_snapshot.snapshot.current_epoch,
+            authenticated_snapshot.snapshot.checkpoint_seq,
+            &bundle_sha3_256,
+        );
+        let bundle_signature = authority_kp.sign_protected(
+            authority_key_id,
+            authenticated_snapshot.snapshot.current_epoch,
+            format!("{nonce}-bundle"),
+            expires_at,
+            &sig_payload,
+        )?;
+
         let bundle = PersistedOfflineBundle {
             authenticated_snapshot: authenticated_snapshot.clone(),
             egress_policies,
             structured_policies,
             applied_sync_digests,
+            bundle_sha3_256,
+            bundle_signature,
         };
 
         if let Some(parent) = self.snapshot_path.parent() {
@@ -1665,6 +1774,30 @@ impl PersistentOfflineGovernanceStore {
         let registry = bundle.authenticated_snapshot.verify_and_restore(
             hwm.min_epoch,
             hwm.min_checkpoint_seq,
+            now_epoch_secs,
+        )?;
+
+        let expected_bundle_digest = Self::compute_bundle_digest(
+            &bundle.authenticated_snapshot.snapshot_sha3_256,
+            &bundle.egress_policies,
+            &bundle.structured_policies,
+            &bundle.applied_sync_digests,
+        );
+        if expected_bundle_digest != bundle.bundle_sha3_256 {
+            return Err(GovernanceError::Crypto(
+                HybridAuthError::InvalidClassicalSignature,
+            ));
+        }
+
+        let sig_payload = Self::bundle_signature_payload(
+            bundle.authenticated_snapshot.snapshot.current_epoch,
+            bundle.authenticated_snapshot.snapshot.checkpoint_seq,
+            &bundle.bundle_sha3_256,
+        );
+        registry.verify_authorized_action_stateless(
+            &bundle.bundle_signature,
+            &sig_payload,
+            Permission::AdmitTrustRoot,
             now_epoch_secs,
         )?;
 

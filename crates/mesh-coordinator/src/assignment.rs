@@ -150,6 +150,11 @@ impl BoundedDeadlineReassigner {
 
         let mut report = ReassignmentBatchReport::default();
 
+        let policy_valid = policy.min_health_score.is_finite()
+            && policy.min_bandwidth_mbps.is_finite()
+            && policy.max_latency_ms.is_finite()
+            && policy.max_latency_ms >= 0.0;
+
         for task in ordered {
             if task.reassignment_count >= policy.max_reassignments_per_task {
                 report.rejected.push(ReassignmentRejection {
@@ -157,6 +162,16 @@ impl BoundedDeadlineReassigner {
                     reason: ReassignmentRejectionReason::MaxReassignmentsExceeded {
                         attempts: task.reassignment_count,
                         limit: policy.max_reassignments_per_task,
+                    },
+                });
+                continue;
+            }
+
+            if !policy_valid {
+                report.rejected.push(ReassignmentRejection {
+                    task_id: task.task_id.clone(),
+                    reason: ReassignmentRejectionReason::NoEligibleWorkerWithCapacity {
+                        required_compute_mb: task.required_compute_mb,
                     },
                 });
                 continue;
@@ -173,6 +188,13 @@ impl BoundedDeadlineReassigner {
                 if task.prior_node_id.as_deref() == Some(worker.node_id.as_str()) {
                     continue;
                 }
+                if !worker.health_score.is_finite()
+                    || !worker.bandwidth_mbps.is_finite()
+                    || !worker.estimated_latency_ms.is_finite()
+                    || worker.estimated_latency_ms < 0.0
+                {
+                    continue;
+                }
                 if worker.health_score < policy.min_health_score
                     || worker.bandwidth_mbps < policy.min_bandwidth_mbps
                     || worker.estimated_latency_ms > policy.max_latency_ms
@@ -184,14 +206,22 @@ impl BoundedDeadlineReassigner {
                 }
 
                 any_capacity_match = true;
-                let latency_ms = worker.estimated_latency_ms.max(0.0).ceil() as u64;
+                let latency_ms = worker.estimated_latency_ms.ceil() as u64;
                 let projected = now_ms
                     .saturating_add(policy.migration_overhead_ms)
                     .saturating_add(worker.queued_exec_ms)
                     .saturating_add(task.estimated_exec_ms)
                     .saturating_add(latency_ms);
 
-                if best_completion.is_none_or(|cur| projected < cur) {
+                let better = match (best_completion, best_idx) {
+                    (None, _) => true,
+                    (Some(cur), Some(prev_idx)) => {
+                        projected < cur
+                            || (projected == cur && worker.node_id < workers[prev_idx].node_id)
+                    }
+                    (Some(cur), None) => projected < cur,
+                };
+                if better {
                     best_completion = Some(projected);
                     best_idx = Some(idx);
                 }

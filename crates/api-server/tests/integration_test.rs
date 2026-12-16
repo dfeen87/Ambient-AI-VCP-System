@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 
 use api_server::models::*;
+use api_server::sqlx::{self, PgPool};
 use api_server::state::AppState;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 // Note: Database-dependent tests are commented out because they require TEST_DATABASE_URL
@@ -424,7 +424,9 @@ async fn test_pending_task_captures_newly_registered_node() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -499,7 +501,9 @@ async fn test_completed_task_marks_assignments_disconnected() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -603,7 +607,9 @@ async fn test_task_assignment_uses_universal_node_type_any() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -679,7 +685,9 @@ async fn test_task_assignment_excludes_non_matching_node_types() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -753,7 +761,9 @@ async fn test_state_register_node() {
     let pool = PgPool::connect(&db_url)
         .await
         .expect("connect to postgres for integration test");
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply cleanly");
@@ -798,7 +808,9 @@ async fn test_node_deletion_disconnects_tasks_and_reassigns() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -946,7 +958,9 @@ async fn test_node_deletion_reverts_task_to_pending_without_fallback() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -1046,7 +1060,9 @@ async fn test_node_rejection_disconnects_task_assignments() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -1172,7 +1188,9 @@ async fn test_heartbeat_triggers_pending_task_assignment() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -1320,7 +1338,9 @@ async fn test_phase4a_db_submit_task_result_enforces_context_bound_proof() {
         .await
         .expect("connect to postgres for integration test");
 
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply successfully for integration test");
@@ -1490,7 +1510,75 @@ async fn test_phase4a_db_submit_task_result_enforces_context_bound_proof() {
         .await;
     assert!(downgrade_res.is_err());
 
-    // 3. Legitimate context-bound proof succeeds
+    // 3. Without active TrustRegistry & WorkerExecutionReceipt, ProtectedHybridPq MUST fail closed (R2).
+    let no_reg_res = state
+        .submit_task_result(
+            task_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: result_json.clone(),
+                execution_time_ms: Some(15),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof.public_inputs),
+                ),
+                circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                execution_receipt: None,
+            },
+            owner_id,
+        )
+        .await;
+    assert!(no_reg_res.is_err());
+
+    // Enroll TrustRegistry + worker key and attach signed WorkerExecutionReceipt -> succeeds.
+    use trust_governance::{
+        canonical_json_digest, max_permissions_for_role, AuthorityRole, CredentialEnrollment,
+        HybridKeyPair, TrustRegistry, WorkerExecutionReceipt,
+    };
+    let root_kp = HybridKeyPair::from_independent_seeds([11u8; 32], [12u8; 32]).unwrap();
+    let worker_kp = HybridKeyPair::from_independent_seeds([13u8; 32], [14u8; 32]).unwrap();
+    let mut reg =
+        TrustRegistry::new(1, "root-p4a", root_kp.public_key(), "p4a-root-domain").unwrap();
+    let enroll = CredentialEnrollment {
+        key_id: "worker-p4a-1".into(),
+        role: AuthorityRole::ExecutionWorker,
+        permissions: max_permissions_for_role(AuthorityRole::ExecutionWorker),
+        public_key: worker_kp.public_key(),
+        trust_root_id: "p4a-worker-domain".into(),
+        valid_from_epoch: 1,
+        valid_until_epoch: None,
+    };
+    let admit_sig = root_kp
+        .sign_protected(
+            "root-p4a",
+            1,
+            "admit-worker-p4a",
+            u64::MAX / 2,
+            &enroll.canonical_payload("admit_credential", None),
+        )
+        .unwrap();
+    reg.admit_credential(enroll, &admit_sig, 100).unwrap();
+    state.set_trust_registry(reg).await.unwrap();
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rcpt = WorkerExecutionReceipt::sign(
+        "worker-p4a-1",
+        &submitted_task.task_id,
+        &node_id,
+        ctx.input_digest,
+        canonical_json_digest(&result_json),
+        1,
+        "p4a-rcpt-1",
+        now_secs + 3600,
+        &worker_kp,
+    )
+    .unwrap();
+
     let ok_res = state
         .submit_task_result(
             task_uuid,
@@ -1505,12 +1593,12 @@ async fn test_phase4a_db_submit_task_result_enforces_context_bound_proof() {
                     base64::engine::general_purpose::STANDARD.encode(&proof.public_inputs),
                 ),
                 circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
-                execution_receipt: None,
+                execution_receipt: Some(serde_json::to_value(&rcpt).unwrap()),
             },
             owner_id,
         )
         .await
-        .expect("legitimate context-bound proof should succeed");
+        .expect("legitimate context-bound proof + receipt should succeed");
     assert_eq!(ok_res["proof_verified"], true);
 
     sqlx::query(
@@ -1544,7 +1632,9 @@ async fn test_phase4b_db_governance_restart_receipts_and_concurrency() {
     let db_url = require_test_db_url();
 
     let pool = PgPool::connect(&db_url).await.expect("connect to postgres");
-    sqlx::migrate!("./migrations")
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
         .run(&pool)
         .await
         .expect("migrations should apply");
@@ -1781,4 +1871,373 @@ async fn test_phase4b_db_governance_restart_receipts_and_concurrency() {
     .execute(&pool)
     .await
     .expect("cleanup after test");
+}
+
+/// Phase 4C R1 + R2 + R3 live PostgreSQL verification:
+/// - R1: `bootstrap_protected_startup` fails closed on stateless/empty governance DB,
+///   and succeeds after persisted TrustRegistry + VK reload.
+/// - R2: Protected mode rejects `legacy_classical` tasks and missing `TrustRegistry` / receipt.
+/// - R3: Same-epoch credential revocation rejects subsequent commit in the SAME epoch,
+///   and atomic `governance_replay_guard` prevents receipt nonce replay even across restart.
+#[tokio::test]
+async fn test_phase4c_r1_r2_r3_protected_startup_same_epoch_revocation_and_crash_replay_safety() {
+    use api_server::state::build_api_task_context;
+    use base64::Engine;
+    use std::sync::Arc;
+    use trust_governance::{
+        canonical_json_digest, canonical_revoke_credential_payload, max_permissions_for_role,
+        AuthorityRole, CredentialEnrollment, HybridKeyPair, SecurityProfile, TrustRegistry,
+        WorkerExecutionReceipt,
+    };
+    use zk_prover::{
+        test_fixtures::insecure_test_setup_with_seed, CommitmentConsistencyProver,
+        EXPERIMENTAL_COMMITMENT_CIRCUIT_ID,
+    };
+
+    let db_url = require_test_db_url();
+    let pool = PgPool::connect(&db_url).await.expect("connect to postgres");
+    api_server::db::migrator()
+        .await
+        .expect("load migrations directory")
+        .run(&pool)
+        .await
+        .expect("migrations should apply");
+    sqlx::query(
+        "TRUNCATE TABLE worker_execution_receipts, authorized_task_contexts, trusted_verifier_keys, governance_replay_guard, governance_policy_versions, governance_credentials, task_assignments, tasks, nodes, users CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .expect("cleanup before phase4c db test");
+    sqlx::query("UPDATE governance_state SET current_epoch = 1, checkpoint_seq = 0, min_epoch_hwm = 1 WHERE singleton_id = 1")
+        .execute(&pool)
+        .await
+        .expect("reset governance_state");
+
+    // R1 negative 1: protected mode with no DB fails closed
+    assert!(AppState::new(None)
+        .with_protected_mode(true)
+        .bootstrap_protected_startup()
+        .await
+        .is_err());
+
+    // R1 negative 2: protected mode on empty DB (no persisted credentials or VKs) fails closed
+    assert!(AppState::new(Some(pool.clone()))
+        .with_protected_mode(true)
+        .bootstrap_protected_startup()
+        .await
+        .is_err());
+
+    // Provision persisted TrustRegistry + VK
+    let root_kp = HybridKeyPair::from_independent_seeds([61u8; 32], [62u8; 32]).unwrap();
+    let worker1_kp = HybridKeyPair::from_independent_seeds([63u8; 32], [64u8; 32]).unwrap();
+    let worker2_kp = HybridKeyPair::from_independent_seeds([65u8; 32], [66u8; 32]).unwrap();
+    let mut reg = TrustRegistry::new(1, "root-4c", root_kp.public_key(), "domain-root-4c").unwrap();
+    for (kid, kp, dom, nonce) in [
+        ("worker-4c-1", &worker1_kp, "domain-w1", "admit-4c-1"),
+        ("worker-4c-2", &worker2_kp, "domain-w2", "admit-4c-2"),
+    ] {
+        let enroll = CredentialEnrollment {
+            key_id: kid.into(),
+            role: AuthorityRole::ExecutionWorker,
+            permissions: max_permissions_for_role(AuthorityRole::ExecutionWorker),
+            public_key: kp.public_key(),
+            trust_root_id: dom.into(),
+            valid_from_epoch: 1,
+            valid_until_epoch: None,
+        };
+        let auth = root_kp
+            .sign_protected(
+                "root-4c",
+                1,
+                nonce,
+                u64::MAX / 2,
+                &enroll.canonical_payload("admit_credential", None),
+            )
+            .unwrap();
+        reg.admit_credential(enroll, &auth, 100).unwrap();
+    }
+
+    let bootstrap = AppState::new(Some(pool.clone()));
+    bootstrap.set_trust_registry(reg).await.unwrap();
+    let (pk, vk, vk_fp) = insecure_test_setup_with_seed(0x4C11);
+    bootstrap
+        .register_trusted_vk(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, &vk)
+        .await
+        .unwrap();
+
+    // R1 positive: fresh AppState in protected_mode reloads governance & starts cleanly
+    let server = Arc::new(AppState::new(Some(pool.clone())).with_protected_mode(true));
+    server
+        .bootstrap_protected_startup()
+        .await
+        .expect("protected startup succeeds when persisted governance + VK are valid");
+
+    let owner_id = ensure_test_user(&pool, Uuid::new_v4()).await;
+    let creator_id = ensure_test_user(&pool, Uuid::new_v4()).await;
+
+    // R2: legacy_classical task rejected in protected_mode
+    assert!(server
+        .submit_task(
+            TaskSubmission {
+                task_type: "computation".to_string(),
+                wasm_module: None,
+                inputs: serde_json::json!({"x": 1}),
+                requirements: TaskRequirements {
+                    min_nodes: 1,
+                    max_execution_time_sec: 300,
+                    require_gpu: false,
+                    require_proof: false,
+                },
+                security_profile: Some("legacy_classical".to_string()),
+                circuit_id: None,
+                verification_key_fingerprint: None,
+            },
+            creator_id,
+        )
+        .await
+        .is_err());
+
+    let node_id = format!("node-4c-{}", Uuid::new_v4());
+    server
+        .register_node(
+            NodeRegistration {
+                node_id: node_id.clone(),
+                region: "us-east".to_string(),
+                node_type: "compute".to_string(),
+                capabilities: NodeCapabilities {
+                    bandwidth_mbps: 500.0,
+                    cpu_cores: 8,
+                    memory_gb: 16.0,
+                    gpu_available: false,
+                },
+                observability_port: None,
+            },
+            owner_id,
+        )
+        .await
+        .unwrap();
+
+    let submit_protected = |inputs: serde_json::Value| {
+        let srv = Arc::clone(&server);
+        let fp = vk_fp.clone();
+        async move {
+            srv.submit_task(
+                TaskSubmission {
+                    task_type: "computation".to_string(),
+                    wasm_module: None,
+                    inputs,
+                    requirements: TaskRequirements {
+                        min_nodes: 1,
+                        max_execution_time_sec: 300,
+                        require_gpu: false,
+                        require_proof: true,
+                    },
+                    security_profile: Some("protected_hybrid_pq".to_string()),
+                    circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                    verification_key_fingerprint: Some(fp),
+                },
+                creator_id,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // R3a: Same-epoch credential revocation blocks completion commit even in epoch 1!
+    let t1_inputs = serde_json::json!({"task": "rev-race", "n": 1});
+    let t1 = submit_protected(t1_inputs.clone()).await;
+    let t1_uuid = Uuid::parse_str(&t1.task_id).unwrap();
+    let ctx1 = build_api_task_context(
+        t1_uuid,
+        SecurityProfile::ProtectedHybridPq,
+        "computation",
+        None,
+        &t1_inputs,
+        true,
+        1,
+        EXPERIMENTAL_COMMITMENT_CIRCUIT_ID,
+        &vk_fp,
+    );
+    let res1 = serde_json::json!({"ans": 7});
+    let prover = CommitmentConsistencyProver::new(pk, vk).unwrap();
+    let proof1 = prover
+        .generate_proof(&ctx1.commit_with_json_result(&res1), 21)
+        .unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rcpt_revoked_worker = WorkerExecutionReceipt::sign(
+        "worker-4c-1",
+        &t1.task_id,
+        &node_id,
+        ctx1.input_digest,
+        canonical_json_digest(&res1),
+        1,
+        "rcpt-4c-rev-1",
+        now_secs + 3600,
+        &worker1_kp,
+    )
+    .unwrap();
+
+    // Admin revokes worker-4c-1 inside SAME epoch (epoch 1) prior to completion commit
+    let rev_sig = root_kp
+        .sign_protected(
+            "root-4c",
+            1,
+            "revoke-4c-w1",
+            u64::MAX / 2,
+            &canonical_revoke_credential_payload("worker-4c-1", 1),
+        )
+        .unwrap();
+    server
+        .revoke_governance_credential("worker-4c-1", &rev_sig, now_secs)
+        .await
+        .unwrap();
+
+    let revoked_submit = server
+        .submit_task_result(
+            t1_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: res1,
+                execution_time_ms: Some(10),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof1.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof1.public_inputs),
+                ),
+                circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                execution_receipt: Some(serde_json::to_value(&rcpt_revoked_worker).unwrap()),
+            },
+            owner_id,
+        )
+        .await;
+    assert!(
+        revoked_submit.is_err(),
+        "revoked worker credential in same epoch must fail completion commit"
+    );
+
+    // R3b: Complete task with valid worker-4c-2 receipt nonce `shared-nonce-4c`, then restart and
+    // verify replaying `shared-nonce-4c` on another task fails atomically via `governance_replay_guard`.
+    let rcpt_w2 = WorkerExecutionReceipt::sign(
+        "worker-4c-2",
+        &t1.task_id,
+        &node_id,
+        ctx1.input_digest,
+        canonical_json_digest(&serde_json::json!({"ans": 7})),
+        1,
+        "shared-nonce-4c",
+        now_secs + 3600,
+        &worker2_kp,
+    )
+    .unwrap();
+    server
+        .submit_task_result(
+            t1_uuid,
+            NodeTaskResult {
+                node_id: node_id.clone(),
+                result: serde_json::json!({"ans": 7}),
+                execution_time_ms: Some(10),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof1.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof1.public_inputs),
+                ),
+                circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                execution_receipt: Some(serde_json::to_value(&rcpt_w2).unwrap()),
+            },
+            owner_id,
+        )
+        .await
+        .expect("active worker-4c-2 completes t1");
+
+    // Simulate server crash/restart immediately after commit
+    let restarted = Arc::new(AppState::new(Some(pool.clone())).with_protected_mode(true));
+    restarted
+        .bootstrap_protected_startup()
+        .await
+        .expect("restarted server loads persisted governance & replay guard");
+
+    let t2_inputs = serde_json::json!({"task": "replay-across-restart", "n": 2});
+    let t2 = restarted
+        .submit_task(
+            TaskSubmission {
+                task_type: "computation".to_string(),
+                wasm_module: None,
+                inputs: t2_inputs.clone(),
+                requirements: TaskRequirements {
+                    min_nodes: 1,
+                    max_execution_time_sec: 300,
+                    require_gpu: false,
+                    require_proof: true,
+                },
+                security_profile: Some("protected_hybrid_pq".to_string()),
+                circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                verification_key_fingerprint: Some(vk_fp.clone()),
+            },
+            creator_id,
+        )
+        .await
+        .unwrap();
+    let t2_uuid = Uuid::parse_str(&t2.task_id).unwrap();
+    let ctx2 = build_api_task_context(
+        t2_uuid,
+        SecurityProfile::ProtectedHybridPq,
+        "computation",
+        None,
+        &t2_inputs,
+        true,
+        1,
+        EXPERIMENTAL_COMMITMENT_CIRCUIT_ID,
+        &vk_fp,
+    );
+    let res2 = serde_json::json!({"ans": 8});
+    let proof2 = prover
+        .generate_proof(&ctx2.commit_with_json_result(&res2), 22)
+        .unwrap();
+    let replayed_nonce_rcpt = WorkerExecutionReceipt::sign(
+        "worker-4c-2",
+        &t2.task_id,
+        &node_id,
+        ctx2.input_digest,
+        canonical_json_digest(&res2),
+        1,
+        "shared-nonce-4c", // Exact same (epoch=1, key_id=worker-4c-2, nonce) used on t1!
+        now_secs + 3600,
+        &worker2_kp,
+    )
+    .unwrap();
+    let replay_res = restarted
+        .submit_task_result(
+            t2_uuid,
+            NodeTaskResult {
+                node_id,
+                result: res2,
+                execution_time_ms: Some(10),
+                proof_data: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof2.proof_data),
+                ),
+                public_inputs: Some(
+                    base64::engine::general_purpose::STANDARD.encode(&proof2.public_inputs),
+                ),
+                circuit_id: Some(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string()),
+                execution_receipt: Some(serde_json::to_value(&replayed_nonce_rcpt).unwrap()),
+            },
+            owner_id,
+        )
+        .await;
+    assert!(
+        replay_res.is_err(),
+        "replayed receipt nonce across restart must be rejected"
+    );
+
+    sqlx::query(
+        "TRUNCATE TABLE worker_execution_receipts, authorized_task_contexts, trusted_verifier_keys, governance_replay_guard, governance_policy_versions, governance_credentials, task_assignments, tasks, nodes, users CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .expect("cleanup after phase4c db test");
 }

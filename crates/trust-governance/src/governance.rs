@@ -142,6 +142,9 @@ pub enum GovernanceError {
         f: usize,
     },
 
+    #[error("invalid governance configuration: {0}")]
+    InvalidConfiguration(String),
+
     #[error("cryptographic verification error: {0}")]
     Crypto(#[from] HybridAuthError),
 }
@@ -231,6 +234,137 @@ impl DependencyGraph {
             transitive_intersection,
             hidden_transitive_roots,
         }
+    }
+
+    /// Exact minimum initiating-root cut `κ_T(F; A)` (CRV-DEF-003) over small finite target
+    /// families `targets`, where each target `T ∈ targets` is a slice of components that must
+    /// all be compromised (`T ⊆ B(F ∪ X)`) for `T` to succeed.
+    ///
+    /// Returns `Some((min_cost, witness_roots))` for the smallest additional initiating-root
+    /// subset `X ⊆ A \ F`, or `None` if no target in `targets` is reachable (`+∞`).
+    /// Caps candidate initiating roots at 20 for exact subset enumeration.
+    pub fn minimum_initiating_root_cut(
+        &self,
+        targets: &[&[&str]],
+        prior_failures: &HashSet<&str>,
+        admissible_roots: Option<&HashSet<&str>>,
+    ) -> Result<Option<(usize, BTreeSet<String>)>, GovernanceError> {
+        if targets.is_empty() {
+            return Ok(None);
+        }
+
+        // Collect all nodes appearing in the graph and targets.
+        let mut all_nodes: BTreeSet<String> = BTreeSet::new();
+        for (entity, deps) in &self.edges {
+            all_nodes.insert(entity.clone());
+            for dep in deps {
+                all_nodes.insert(dep.clone());
+            }
+        }
+        for &target in targets {
+            for &comp in target {
+                all_nodes.insert(comp.to_string());
+            }
+        }
+        for &f in prior_failures {
+            all_nodes.insert(f.to_string());
+        }
+
+        // Candidate additional initiating roots A \ F.
+        let candidates: Vec<String> = all_nodes
+            .iter()
+            .filter(|r| !prior_failures.contains(r.as_str()))
+            .filter(|r| admissible_roots.is_none_or(|adm| adm.contains(r.as_str())))
+            .cloned()
+            .collect();
+
+        // Precompute blast radius B({r}) for prior failures and each candidate root.
+        let prior_vec: Vec<&str> = prior_failures.iter().copied().collect();
+        let prior_closure = self.transitive_closure(&prior_vec);
+
+        let is_compromised_by = |root: &str, comp: &str| -> bool {
+            // Component `comp` is compromised by initiating root `root` iff `root ∈ cl(comp)`
+            // in the `entity -> depends_on` graph (i.e. `comp` transitively depends on `root`).
+            self.transitive_closure(&[comp]).contains(root)
+        };
+
+        // Check if any target is already compromised under prior_failures alone (cost = 0).
+        for &target in targets {
+            if !target.is_empty()
+                && target
+                    .iter()
+                    .all(|&comp| !self.transitive_closure(&[comp]).is_disjoint(&prior_closure))
+            {
+                return Ok(Some((0, BTreeSet::new())));
+            }
+        }
+
+        if candidates.len() > 20 {
+            return Err(GovernanceError::InvalidConfiguration(format!(
+                "minimum_initiating_root_cut supports at most 20 candidate roots, got {}",
+                candidates.len()
+            )));
+        }
+
+        let n = candidates.len();
+        // Precompute bitmask of candidate roots that compromise each component of each target.
+        let mut target_hit_masks: Vec<Vec<u32>> = Vec::with_capacity(targets.len());
+        for &target in targets {
+            if target.is_empty() {
+                continue;
+            }
+            let mut masks = Vec::new();
+            let mut reachable = true;
+            for &comp in target {
+                let comp_already_hit =
+                    !self.transitive_closure(&[comp]).is_disjoint(&prior_closure);
+                if comp_already_hit {
+                    continue;
+                }
+                let mut mask = 0u32;
+                for (i, cand) in candidates.iter().enumerate() {
+                    if is_compromised_by(cand, comp) {
+                        mask |= 1u32 << i;
+                    }
+                }
+                if mask == 0 {
+                    reachable = false;
+                    break;
+                }
+                masks.push(mask);
+            }
+            if reachable {
+                target_hit_masks.push(masks);
+            }
+        }
+
+        if target_hit_masks.is_empty() {
+            return Ok(None);
+        }
+
+        let mut best: Option<(usize, BTreeSet<String>)> = None;
+        let total = 1usize << n;
+        for subset in 1usize..total {
+            let pop = subset.count_ones() as usize;
+            if best.as_ref().is_some_and(|(b_cost, _)| pop >= *b_cost) {
+                continue;
+            }
+            let subset_u32 = subset as u32;
+            let hits_any_target = target_hit_masks
+                .iter()
+                .any(|req_masks| req_masks.iter().all(|&m| (subset_u32 & m) != 0));
+            if hits_any_target {
+                let mut witness = BTreeSet::new();
+                for (i, cand) in candidates.iter().enumerate() {
+                    if (subset_u32 & (1u32 << i)) != 0 {
+                        witness.insert(cand.clone());
+                    }
+                }
+                best = Some((pop, witness));
+            }
+        }
+
+        Ok(best)
     }
 }
 
@@ -383,7 +517,23 @@ pub fn evaluate_quorum_with_dependencies(
     compromised_roots: &[&str],
     graph: &DependencyGraph,
 ) -> Result<QuorumGovernanceResult, GovernanceError> {
-    let base = evaluate_byzantine_quorum(params)?;
+    if member_roots.len() != params.n {
+        return Err(GovernanceError::InvalidConfiguration(format!(
+            "member_roots length ({}) must equal committee size n ({})",
+            member_roots.len(),
+            params.n
+        )));
+    }
+    let mut seen_members = HashSet::with_capacity(member_roots.len());
+    for &(member_id, _) in member_roots {
+        if member_id.is_empty() || !seen_members.insert(member_id) {
+            return Err(GovernanceError::InvalidConfiguration(format!(
+                "duplicate or empty committee member_id '{member_id}'"
+            )));
+        }
+    }
+
+    let _base = evaluate_byzantine_quorum(params)?;
     let compromised_set: HashSet<&str> = compromised_roots.iter().copied().collect();
 
     let mut effective_c = 0usize;
@@ -394,18 +544,34 @@ pub fn evaluate_quorum_with_dependencies(
         }
     }
 
-    let eff_lhs = effective_c
+    let effective_c_bound = effective_c.max(params.c);
+    let eff_lhs = effective_c_bound
         .saturating_mul(3)
         .saturating_add(params.f.saturating_mul(2));
     if eff_lhs >= params.n {
         return Err(GovernanceError::SharedRootQuorumCollapse {
             n: params.n,
-            effective_c,
+            effective_c: effective_c_bound,
             f: params.f,
         });
     }
 
-    Ok(base)
+    let q_star = params.n - effective_c_bound - params.f;
+    let margin = params.n - eff_lhs;
+
+    Ok(QuorumGovernanceResult {
+        n: params.n,
+        c: effective_c_bound,
+        f: params.f,
+        q_star,
+        guaranteed_honest_intersection_margin: margin,
+        assumptions: QuorumAssumptions {
+            static_committee_within_epoch: true,
+            requires_closure_disjoint_member_roots: true,
+            is_byzantine_consensus_protocol: false,
+            summary: "Applies to single-epoch static committees with closure-disjoint trust roots under <=c_eff Byzantine and <=f crash faults; quorum arithmetic alone is not a consensus protocol.".to_string(),
+        },
+    })
 }
 
 /// Policy version record used to detect stale or conflicting policy synchronizations.
@@ -449,9 +615,19 @@ impl TrustRegistry {
         genesis_public_key: HybridPublicKey,
         genesis_trust_root_id: impl Into<String>,
     ) -> Result<Self, GovernanceError> {
+        if initial_epoch == 0 {
+            return Err(GovernanceError::InvalidConfiguration(
+                "initial_epoch must be >= 1".into(),
+            ));
+        }
         genesis_public_key.validate()?;
         let key_id = genesis_key_id.into();
         let trust_root_id = genesis_trust_root_id.into();
+        if key_id.is_empty() || trust_root_id.is_empty() {
+            return Err(GovernanceError::InvalidConfiguration(
+                "genesis_key_id and genesis_trust_root_id must be non-empty".into(),
+            ));
+        }
         let role = AuthorityRole::TrustRootAuthority;
         let permissions = max_permissions_for_role(role);
 
@@ -617,6 +793,26 @@ impl TrustRegistry {
             .expect("credential presence verified above"))
     }
 
+    /// Check whether `(epoch, signer_key_id, nonce)` was already recorded in the replay guard.
+    pub fn has_seen_replay(&self, epoch: u64, signer_key_id: &str, nonce: &str) -> bool {
+        self.replay_guard
+            .entries()
+            .iter()
+            .any(|(e, k, n)| *e == epoch && k == signer_key_id && n == nonce)
+    }
+
+    /// Record a previously verified replay-guard tuple into in-memory state (e.g., after DB commit).
+    pub fn record_replay_nonce(
+        &mut self,
+        epoch: u64,
+        signer_key_id: &str,
+        nonce: &str,
+    ) -> Result<(), GovernanceError> {
+        self.replay_guard
+            .check_and_record(epoch, signer_key_id, nonce)?;
+        Ok(())
+    }
+
     /// Verify a protected authorization bundle in read-only mode (without mutating replay state).
     pub fn verify_authorized_action_stateless(
         &self,
@@ -681,6 +877,19 @@ impl TrustRegistry {
         governance_auth: &HybridSignatureBundle,
         now_epoch_secs: u64,
     ) -> Result<(), GovernanceError> {
+        if proposal.key_id.is_empty() || proposal.trust_root_id.is_empty() {
+            return Err(GovernanceError::InvalidConfiguration(
+                "credential key_id and trust_root_id must be non-empty".into(),
+            ));
+        }
+        if proposal
+            .valid_until_epoch
+            .is_some_and(|until| until < proposal.valid_from_epoch)
+        {
+            return Err(GovernanceError::InvalidConfiguration(
+                "valid_until_epoch must be >= valid_from_epoch".into(),
+            ));
+        }
         if governance_auth.signer_key_id == proposal.key_id {
             return Err(GovernanceError::SelfAuthorizationRejected(proposal.key_id));
         }
@@ -726,8 +935,13 @@ impl TrustRegistry {
         governance_auth: &HybridSignatureBundle,
         now_epoch_secs: u64,
     ) -> Result<(), GovernanceError> {
-        if !self.credentials.contains_key(target_key_id) {
+        let Some(existing) = self.credentials.get(target_key_id) else {
             return Err(GovernanceError::UnknownCredential(
+                target_key_id.to_string(),
+            ));
+        };
+        if existing.revoked {
+            return Err(GovernanceError::CredentialRevoked(
                 target_key_id.to_string(),
             ));
         }
@@ -756,13 +970,31 @@ impl TrustRegistry {
         governance_auth: &HybridSignatureBundle,
         now_epoch_secs: u64,
     ) -> Result<(), GovernanceError> {
+        if new_proposal.key_id.is_empty() || new_proposal.trust_root_id.is_empty() {
+            return Err(GovernanceError::InvalidConfiguration(
+                "replacement credential key_id and trust_root_id must be non-empty".into(),
+            ));
+        }
+        if new_proposal
+            .valid_until_epoch
+            .is_some_and(|until| until < new_proposal.valid_from_epoch)
+        {
+            return Err(GovernanceError::InvalidConfiguration(
+                "valid_until_epoch must be >= valid_from_epoch".into(),
+            ));
+        }
         if governance_auth.signer_key_id == new_proposal.key_id {
             return Err(GovernanceError::SelfAuthorizationRejected(
                 new_proposal.key_id,
             ));
         }
-        if !self.credentials.contains_key(old_key_id) {
+        let Some(old_cred) = self.credentials.get(old_key_id) else {
             return Err(GovernanceError::UnknownCredential(old_key_id.to_string()));
+        };
+        if old_cred.replaced_by.is_some() {
+            return Err(GovernanceError::InvalidConfiguration(format!(
+                "credential '{old_key_id}' has already been replaced"
+            )));
         }
         if self.credentials.contains_key(&new_proposal.key_id) {
             return Err(GovernanceError::DuplicateCredential(new_proposal.key_id));

@@ -6,7 +6,7 @@ use anyhow::Result;
 use ark_bn254::{Bn254, Fr};
 use ark_ff::{PrimeField, Zero};
 use ark_groth16::{Groth16, ProvingKey as ArkProvingKey};
-use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
+use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_snark::SNARK;
 use ark_std::rand::SeedableRng;

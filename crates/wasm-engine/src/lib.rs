@@ -7,8 +7,11 @@ use std::time::Instant;
 
 #[cfg(feature = "wasm-runtime")]
 use wasmedge_sdk::{
-    config::{CommonConfigOptions, ConfigBuilder},
-    params, VmBuilder,
+    config::{
+        CommonConfigOptions, ConfigBuilder, HostRegistrationConfigOptions, RuntimeConfigOptions,
+        StatisticsConfigOptions,
+    },
+    ExternalInstanceType, Module, Statistics, ValType, VmBuilder, WasmValue,
 };
 
 pub mod limits;
@@ -45,6 +48,7 @@ pub struct WasmResult {
 pub struct WasmEngine {
     _runtime: WasmRuntime,
     limits: SandboxLimits,
+    capabilities: SandboxCapabilities,
 }
 
 impl WasmEngine {
@@ -52,11 +56,35 @@ impl WasmEngine {
         Self {
             _runtime: runtime,
             limits,
+            capabilities: SandboxCapabilities::default(),
         }
+    }
+
+    /// Configure explicit sandbox capability flags (default-deny for filesystem & network).
+    pub fn with_capabilities(mut self, capabilities: SandboxCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Active sandbox capabilities for this engine instance.
+    pub fn capabilities(&self) -> &SandboxCapabilities {
+        &self.capabilities
     }
 
     pub async fn execute(&self, call: WasmCall) -> Result<WasmResult> {
         let start = Instant::now();
+
+        if self.limits.memory_mb == 0 || self.limits.timeout_seconds == 0 {
+            return Ok(WasmResult {
+                output: vec![],
+                execution_time_ms: 0,
+                gas_used: 0,
+                success: false,
+                error: Some(
+                    "Invalid sandbox limits: memory_mb and timeout_seconds must be > 0".to_string(),
+                ),
+            });
+        }
 
         let canonical_module_path = match canonicalize_module_path(&call.module_path) {
             Ok(p) => p,
@@ -112,32 +140,154 @@ impl WasmEngine {
 
     #[cfg(feature = "wasm-runtime")]
     async fn execute_wasmedge(&self, call: &WasmCall, start: Instant) -> Result<WasmResult> {
-        let config = ConfigBuilder::new(CommonConfigOptions::default())
-            .with_bulk_memory_operations(true)
-            .build()?;
+        let max_pages = self.limits.memory_mb.saturating_mul(16).max(1);
+        let enable_wasi = self.capabilities.filesystem_access || self.capabilities.network_access;
 
-        let mut vm = VmBuilder::new().with_config(config).build()?;
+        let common_options = CommonConfigOptions::default()
+            .bulk_memory_operations(true)
+            .threads(false);
+        let runtime_options = RuntimeConfigOptions::default().max_memory_pages(max_pages);
+        let host_options = HostRegistrationConfigOptions::default().wasi(enable_wasi);
+        let stat_options = StatisticsConfigOptions::new()
+            .count_instructions(true)
+            .measure_cost(self.limits.gas_metering_enabled)
+            .measure_time(true);
 
-        vm.load_wasm_from_file(&call.module_path)?;
-        vm.validate()?;
+        let config = ConfigBuilder::new(common_options)
+            .with_runtime_config(runtime_options)
+            .with_host_registration_config(host_options)
+            .with_statistics_config(stat_options)
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to build WasmEdge config: {e}"))?;
+
+        let module = Module::from_file(Some(&config), &call.module_path)
+            .map_err(|e| anyhow::anyhow!("WASM module load/validation failed: {e}"))?;
+
+        // Enforce import sandbox policy prior to instantiation:
+        // default-deny all host/WASI imports when filesystem & network capabilities are false.
+        for imp in module.imports() {
+            let mod_name = imp.module_name();
+            let sym_name = imp.name();
+            let permitted = enable_wasi && mod_name == "wasi_snapshot_preview1";
+            if !permitted {
+                return Ok(WasmResult {
+                    output: vec![],
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    gas_used: 0,
+                    success: false,
+                    error: Some(format!(
+                        "Unauthorized WASM import '{mod_name}::{sym_name}' blocked by sandbox policy"
+                    )),
+                });
+            }
+        }
+
+        // Encode inputs strictly according to exported function parameter arity/types.
+        let arg_values: Vec<WasmValue> = match module.get_export(&call.function_name) {
+            Some(ExternalInstanceType::Func(func_ty)) => {
+                let param_types = func_ty.args().unwrap_or(&[]);
+                if param_types.is_empty() {
+                    Vec::new()
+                } else if param_types.iter().all(|t| *t == ValType::I32)
+                    && call.inputs.len() == param_types.len() * 4
+                {
+                    call.inputs
+                        .chunks_exact(4)
+                        .map(|chunk| {
+                            WasmValue::from_i32(i32::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]))
+                        })
+                        .collect()
+                } else {
+                    return Ok(WasmResult {
+                        output: vec![],
+                        execution_time_ms: start.elapsed().as_millis() as u64,
+                        gas_used: 0,
+                        success: false,
+                        error: Some(format!(
+                            "Input encoding mismatch for function '{}' (expected {} args)",
+                            call.function_name,
+                            param_types.len()
+                        )),
+                    });
+                }
+            }
+            Some(other) => {
+                return Ok(WasmResult {
+                    output: vec![],
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    gas_used: 0,
+                    success: false,
+                    error: Some(format!(
+                        "Export '{}' is a {other}, not an executable function",
+                        call.function_name
+                    )),
+                });
+            }
+            None => {
+                return Ok(WasmResult {
+                    output: vec![],
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    gas_used: 0,
+                    success: false,
+                    error: Some(format!(
+                        "Exported function '{}' not found in WASM module",
+                        call.function_name
+                    )),
+                });
+            }
+        };
+
+        let mut stat = Statistics::new()
+            .map_err(|e| anyhow::anyhow!("Failed to create WasmEdge statistics: {e}"))?;
+        if self.limits.gas_metering_enabled {
+            let cost_table = vec![1u64; 512];
+            stat.set_cost_table(&cost_table);
+            stat.set_cost_limit(self.limits.max_instructions.max(1));
+        }
+
+        let vm = VmBuilder::new()
+            .with_config(config)
+            .with_statistics(stat)
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to construct WasmEdge VM: {e}"))?;
+        let vm = vm
+            .register_module(Some("module"), module)
+            .map_err(|e| anyhow::anyhow!("Failed to instantiate WASM module: {e}"))?;
 
         let max_duration = std::time::Duration::from_secs(self.limits.timeout_seconds as u64);
-        let result = tokio::time::timeout(max_duration, async move {
-            vm.run_func(Some(&call.function_name), params!())
-        })
-        .await;
+        let func_name = call.function_name.clone();
+        let max_instructions = self.limits.max_instructions;
 
+        let exec_future = tokio::task::spawn_blocking(move || {
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            let run_res =
+                vm.run_func_with_timeout(Some("module"), &func_name, arg_values, max_duration);
+            #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+            let run_res = vm.run_func(Some("module"), &func_name, arg_values);
+            let measured_cost = vm
+                .statistics()
+                .map(|s| s.cost().max(s.count()))
+                .unwrap_or(0);
+            (run_res, measured_cost)
+        });
+
+        let result = tokio::time::timeout(max_duration, exec_future).await;
         let execution_time = start.elapsed().as_millis() as u64;
 
         match result {
             Err(_) => Ok(WasmResult {
                 output: vec![],
                 execution_time_ms: execution_time,
-                gas_used: self.limits.max_instructions,
+                gas_used: max_instructions,
                 success: false,
                 error: Some("Timeout exceeded - execution cancelled".to_string()),
             }),
-            Ok(Ok(returns)) => {
+            Ok(Err(join_err)) => Err(anyhow::anyhow!(
+                "WasmEdge execution task panicked or cancelled: {join_err}"
+            )),
+            Ok(Ok((Ok(returns), measured_cost))) => {
                 let output = if returns.is_empty() {
                     vec![0u8]
                 } else {
@@ -146,21 +296,15 @@ impl WasmEngine {
                 Ok(WasmResult {
                     output,
                     execution_time_ms: execution_time,
-                    gas_used: self
-                        .limits
-                        .max_instructions
-                        .min(execution_time.saturating_mul(10_000)),
+                    gas_used: measured_cost.min(max_instructions),
                     success: true,
                     error: None,
                 })
             }
-            Ok(Err(e)) => Ok(WasmResult {
+            Ok(Ok((Err(e), measured_cost))) => Ok(WasmResult {
                 output: vec![],
                 execution_time_ms: execution_time,
-                gas_used: self
-                    .limits
-                    .max_instructions
-                    .min(execution_time.saturating_mul(10_000)),
+                gas_used: measured_cost.min(max_instructions),
                 success: false,
                 error: Some(e.to_string()),
             }),
@@ -185,8 +329,19 @@ impl WasmEngine {
         Ok((result, trace))
     }
 
-    pub async fn verify_determinism(&self, _module_hash: &str, _inputs: &[u8]) -> bool {
-        true
+    /// Verify deterministic execution correspondence by executing the call twice
+    /// against the same canonicalized module hash and asserting identical outputs.
+    pub async fn verify_call_determinism(&self, call: &WasmCall) -> Result<bool> {
+        let hash_before =
+            Self::hash_module(&canonicalize_module_path(&call.module_path)?.to_string_lossy())?;
+        let first = self.execute(call.clone()).await?;
+        let second = self.execute(call.clone()).await?;
+        let hash_after =
+            Self::hash_module(&canonicalize_module_path(&call.module_path)?.to_string_lossy())?;
+        Ok(hash_before == hash_after
+            && first.success
+            && first.success == second.success
+            && first.output == second.output)
     }
 
     fn hash_module(module_path: &str) -> Result<String> {
@@ -368,6 +523,127 @@ mod tests {
                 }))
                 .unwrap();
             assert!(!escape_res.success);
+
+            // 5. Positive: deterministic input/output correspondence (add(i32, i32) -> i32)
+            let add_wasm = wasmedge_sdk::wat2wasm(
+                br#"(module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))"#,
+            )
+            .expect("compile valid WAT add module");
+            let add_path = tmp_dir.join(format!("add_{}.wasm", std::process::id()));
+            std::fs::write(&add_path, &add_wasm).unwrap();
+            let mut inputs_17_25 = Vec::new();
+            inputs_17_25.extend_from_slice(&17i32.to_le_bytes());
+            inputs_17_25.extend_from_slice(&25i32.to_le_bytes());
+            let add_call = WasmCall {
+                module_path: add_path.to_string_lossy().to_string(),
+                function_name: "add".to_string(),
+                inputs: inputs_17_25,
+            };
+            let add_res = rt.block_on(engine.execute(add_call.clone())).unwrap();
+            assert!(add_res.success, "add should succeed: {:?}", add_res.error);
+            assert_eq!(add_res.output, 42i32.to_le_bytes());
+            assert!(rt
+                .block_on(engine.verify_call_determinism(&add_call))
+                .unwrap());
+            let _ = std::fs::remove_file(&add_path);
+
+            // 6. Negative: unauthorized filesystem & network WASI imports blocked under default sandbox
+            for (label, wat_src) in [
+                (
+                    "wasi_fs",
+                    br#"(module (import "wasi_snapshot_preview1" "path_open" (func (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32))) (func (export "compute") (result i32) i32.const 1))"# as &[u8],
+                ),
+                (
+                    "wasi_net",
+                    br#"(module (import "wasi_snapshot_preview1" "sock_accept" (func (param i32 i32 i32) (result i32))) (func (export "compute") (result i32) i32.const 1))"#,
+                ),
+                (
+                    "arbitrary_host",
+                    br#"(module (import "host" "exfiltrate" (func (param i32) (result i32))) (func (export "compute") (result i32) i32.const 1))"#,
+                ),
+            ] {
+                let wasm_bytes = wasmedge_sdk::wat2wasm(wat_src).unwrap();
+                let imp_path = tmp_dir.join(format!("imp_{}_{}.wasm", label, std::process::id()));
+                std::fs::write(&imp_path, &wasm_bytes).unwrap();
+                let res = rt
+                    .block_on(engine.execute(WasmCall {
+                        module_path: imp_path.to_string_lossy().to_string(),
+                        function_name: "compute".to_string(),
+                        inputs: vec![],
+                    }))
+                    .unwrap();
+                assert!(!res.success, "{label} unauthorized import must be blocked");
+                assert!(
+                    res.error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("Unauthorized WASM import"),
+                    "unexpected error for {label}: {:?}",
+                    res.error
+                );
+                let _ = std::fs::remove_file(&imp_path);
+            }
+
+            // 7. Negative: memory growth beyond SandboxLimits::memory_mb (1 MiB = 16 pages) fails
+            let mem_wasm = wasmedge_sdk::wat2wasm(
+                br#"(module (memory 1) (func (export "grow_bomb") (result i32) (if (result i32) (i32.eq (memory.grow (i32.const 32)) (i32.const -1)) (then (unreachable)) (else (i32.const 1)))))"#,
+            )
+            .unwrap();
+            let mem_path = tmp_dir.join(format!("mem_bomb_{}.wasm", std::process::id()));
+            std::fs::write(&mem_path, &mem_wasm).unwrap();
+            let mem_engine =
+                WasmEngine::new(WasmRuntime::WasmEdge, SandboxLimits::new(1, 5, 100_000));
+            let mem_res = rt
+                .block_on(mem_engine.execute(WasmCall {
+                    module_path: mem_path.to_string_lossy().to_string(),
+                    function_name: "grow_bomb".to_string(),
+                    inputs: vec![],
+                }))
+                .unwrap();
+            assert!(!mem_res.success, "memory growth past 1 MiB must fail");
+            assert!(mem_res.error.is_some());
+            let _ = std::fs::remove_file(&mem_path);
+
+            // 8. Negative: infinite loop interrupted by cost/instruction limit
+            let loop_wasm = wasmedge_sdk::wat2wasm(
+                br#"(module (func (export "spin") (result i32) (loop $l br $l) i32.const 0))"#,
+            )
+            .unwrap();
+            let loop_path = tmp_dir.join(format!("spin_{}.wasm", std::process::id()));
+            std::fs::write(&loop_path, &loop_wasm).unwrap();
+            let gas_engine = WasmEngine::new(WasmRuntime::WasmEdge, SandboxLimits::new(16, 2, 500));
+            let loop_res = rt
+                .block_on(gas_engine.execute(WasmCall {
+                    module_path: loop_path.to_string_lossy().to_string(),
+                    function_name: "spin".to_string(),
+                    inputs: vec![],
+                }))
+                .unwrap();
+            assert!(
+                !loop_res.success,
+                "infinite loop must terminate via cost/timeout bound"
+            );
+            assert!(loop_res.error.is_some());
+            let _ = std::fs::remove_file(&loop_path);
+
+            // 9. Negative: unsupported runtime & zero resource limits fail closed
+            let unsupported = WasmEngine::new(WasmRuntime::Wasmer, SandboxLimits::default());
+            let unsup_res = rt.block_on(unsupported.execute(WasmCall {
+                module_path: valid_path.to_string_lossy().to_string(),
+                function_name: "compute".to_string(),
+                inputs: vec![],
+            }));
+            assert!(unsup_res.is_err());
+
+            let zero_mem = WasmEngine::new(WasmRuntime::WasmEdge, SandboxLimits::new(0, 5, 1000));
+            let zero_res = rt
+                .block_on(zero_mem.execute(WasmCall {
+                    module_path: valid_path.to_string_lossy().to_string(),
+                    function_name: "compute".to_string(),
+                    inputs: vec![],
+                }))
+                .unwrap();
+            assert!(!zero_res.success);
         });
 
         let _ = std::fs::remove_file(&valid_path);

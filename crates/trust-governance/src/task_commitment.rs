@@ -255,6 +255,51 @@ impl WorkerExecutionReceipt {
         )?;
         Ok(())
     }
+
+    /// Verify worker attribution in read-only mode (checking replay guard without mutating it).
+    /// Callers combining verification with a database transaction call this before `BEGIN`,
+    /// claim `(authorization_epoch, signer_key_id, nonce)` atomically inside SQL, and then
+    /// update `TrustRegistry::record_replay_nonce` after commit.
+    pub fn verify_against_context_stateless(
+        &self,
+        expected_context: &CanonicalTaskContext,
+        expected_worker_node_id: &str,
+        expected_result_digest: &[u8; 32],
+        registry: &TrustRegistry,
+        now_epoch_secs: u64,
+    ) -> Result<(), GovernanceError> {
+        if self.task_id != expected_context.task_id
+            || self.worker_node_id != expected_worker_node_id
+            || self.input_digest != expected_context.input_digest
+            || self.result_digest != *expected_result_digest
+            || self.authorization_epoch != expected_context.authorization_epoch
+        {
+            return Err(GovernanceError::Crypto(
+                HybridAuthError::InvalidClassicalSignature,
+            ));
+        }
+
+        if registry.has_seen_replay(
+            self.signature.epoch,
+            &self.signature.signer_key_id,
+            &self.signature.nonce,
+        ) {
+            return Err(GovernanceError::Crypto(HybridAuthError::ReplayDetected {
+                epoch: self.signature.epoch,
+                key_id: self.signature.signer_key_id.clone(),
+                nonce: self.signature.nonce.clone(),
+            }));
+        }
+
+        let payload = self.canonical_payload();
+        registry.verify_authorized_action_stateless(
+            &self.signature,
+            &payload,
+            Permission::SubmitTaskResult,
+            now_epoch_secs,
+        )?;
+        Ok(())
+    }
 }
 
 /// Explicit integrity claim requested by a verifier caller.
