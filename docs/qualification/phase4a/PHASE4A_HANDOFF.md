@@ -41,6 +41,7 @@ Existing public API signatures (`SessionLease`, `LocalSessionManager::activate_s
 ## 3. Dependencies
 
 - **Newly introduced:** `ml-dsa = "0.1.3"` (`Apache-2.0 OR MIT`, RustCrypto pure-Rust FIPS 204 implementation with `zeroize` feature; requires Rust >= 1.87; `Dockerfile` uses `rust:1.88-slim-bookworm` and CI uses `dtolnay/rust-toolchain@stable`).
+- **Updated for Rust `stable` CI compatibility:** `sqlx` in `crates/api-server/Cargo.toml` updated from `0.7` to `0.8` (`0.8.6`) because `sqlx-postgres 0.7.4` fails to compile under current Rust `stable` (`E0277: !: Decode<'_>` / Rust #148922).
 - **Existing cryptographic dependencies reused:** `ring = "0.17"`, `sha3 = "0.10"`, `ark-groth16` / `ark-bn254` `0.5`, `blake2 = "0.10"`.
 
 ---
