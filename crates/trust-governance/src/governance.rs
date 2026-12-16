@@ -285,6 +285,15 @@ pub fn canonical_epoch_advance_payload(from_epoch: u64, to_epoch: u64) -> Vec<u8
     enc.finish()
 }
 
+/// Canonical payload for revoking an existing credential signed by a [`AuthorityRole::TrustRootAuthority`].
+pub fn canonical_revoke_credential_payload(target_key_id: &str, epoch: u64) -> Vec<u8> {
+    let mut enc = CanonicalEncoder::new(DOMAIN_GOVERNANCE_ACTION_V1);
+    enc.push_str("revoke_credential");
+    enc.push_str(target_key_id);
+    enc.push_u64(epoch);
+    enc.finish()
+}
+
 /// Byzantine honest-intersection quorum parameters (`3c + 2f < n`, `q* = n - c - f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ByzantineQuorumParams {
@@ -408,10 +417,23 @@ pub struct PolicyVersionState {
     pub epoch: u64,
 }
 
+/// Serializable, restart-safe snapshot of [`TrustRegistry`] state (public keys only;
+/// private keys are never stored in governance snapshots).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustRegistrySnapshot {
+    pub current_epoch: u64,
+    pub checkpoint_seq: u64,
+    pub credentials: Vec<CredentialRecord>,
+    pub dependency_graph: DependencyGraph,
+    pub replay_entries: Vec<(u64, String, String)>,
+    pub policy_versions: Vec<PolicyVersionState>,
+}
+
 /// Stateful, epoch-aware structural trust registry.
 #[derive(Debug, Clone)]
 pub struct TrustRegistry {
     current_epoch: u64,
+    checkpoint_seq: u64,
     credentials: HashMap<String, CredentialRecord>,
     dependency_graph: DependencyGraph,
     replay_guard: ReplayGuard,
@@ -452,6 +474,7 @@ impl TrustRegistry {
 
         Ok(Self {
             current_epoch: initial_epoch,
+            checkpoint_seq: 0,
             credentials,
             dependency_graph: DependencyGraph::new(),
             replay_guard: ReplayGuard::new(),
@@ -461,6 +484,65 @@ impl TrustRegistry {
 
     pub fn current_epoch(&self) -> u64 {
         self.current_epoch
+    }
+
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.checkpoint_seq
+    }
+
+    pub fn credentials(&self) -> &HashMap<String, CredentialRecord> {
+        &self.credentials
+    }
+
+    pub fn policy_versions(&self) -> &HashMap<String, PolicyVersionState> {
+        &self.policy_versions
+    }
+
+    pub fn is_credential_active_in_epoch(&self, key_id: &str, epoch: u64) -> bool {
+        if epoch != self.current_epoch {
+            return false;
+        }
+        let Some(cred) = self.credentials.get(key_id) else {
+            return false;
+        };
+        !cred.revoked
+            && epoch >= cred.valid_from_epoch
+            && cred.valid_until_epoch.is_none_or(|until| epoch <= until)
+    }
+
+    pub fn to_snapshot(&self) -> TrustRegistrySnapshot {
+        let mut credentials: Vec<_> = self.credentials.values().cloned().collect();
+        credentials.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        let mut policy_versions: Vec<_> = self.policy_versions.values().cloned().collect();
+        policy_versions.sort_by(|a, b| a.policy_id.cmp(&b.policy_id));
+        TrustRegistrySnapshot {
+            current_epoch: self.current_epoch,
+            checkpoint_seq: self.checkpoint_seq,
+            credentials,
+            dependency_graph: self.dependency_graph.clone(),
+            replay_entries: self.replay_guard.entries(),
+            policy_versions,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: TrustRegistrySnapshot) -> Result<Self, GovernanceError> {
+        let mut credentials = HashMap::new();
+        for cred in snapshot.credentials {
+            cred.public_key.validate()?;
+            credentials.insert(cred.key_id.clone(), cred);
+        }
+        let mut policy_versions = HashMap::new();
+        for pv in snapshot.policy_versions {
+            policy_versions.insert(pv.policy_id.clone(), pv);
+        }
+        Ok(Self {
+            current_epoch: snapshot.current_epoch,
+            checkpoint_seq: snapshot.checkpoint_seq,
+            credentials,
+            dependency_graph: snapshot.dependency_graph,
+            replay_guard: ReplayGuard::from_entries(snapshot.replay_entries),
+            policy_versions,
+        })
     }
 
     pub fn dependency_graph(&self) -> &DependencyGraph {
@@ -632,7 +714,34 @@ impl TrustRegistry {
                 replaced_by: None,
             },
         );
+        self.checkpoint_seq += 1;
 
+        Ok(())
+    }
+
+    /// Revoke an existing credential under `TrustRootAuthority` (`RevokeCredential`) governance.
+    pub fn revoke_credential(
+        &mut self,
+        target_key_id: &str,
+        governance_auth: &HybridSignatureBundle,
+        now_epoch_secs: u64,
+    ) -> Result<(), GovernanceError> {
+        if !self.credentials.contains_key(target_key_id) {
+            return Err(GovernanceError::UnknownCredential(
+                target_key_id.to_string(),
+            ));
+        }
+        let payload = canonical_revoke_credential_payload(target_key_id, self.current_epoch);
+        self.verify_authorized_action(
+            governance_auth,
+            &payload,
+            Permission::RevokeCredential,
+            now_epoch_secs,
+        )?;
+        if let Some(cred) = self.credentials.get_mut(target_key_id) {
+            cred.revoked = true;
+        }
+        self.checkpoint_seq += 1;
         Ok(())
     }
 
@@ -690,6 +799,7 @@ impl TrustRegistry {
                 replaced_by: None,
             },
         );
+        self.checkpoint_seq += 1;
 
         Ok(())
     }
@@ -717,6 +827,7 @@ impl TrustRegistry {
         )?;
 
         self.current_epoch = new_epoch;
+        self.checkpoint_seq += 1;
         Ok(())
     }
 
@@ -760,7 +871,97 @@ impl TrustRegistry {
                 epoch,
             },
         );
+        self.checkpoint_seq += 1;
         Ok(true)
+    }
+}
+
+/// Authenticated local persistence envelope for [`TrustRegistrySnapshot`] (Phase 4B Gate F7).
+///
+/// Signed by a `TrustRootAuthority` key so corrupted or forged local state files are
+/// rejected, and checked against a monotonic `(current_epoch, checkpoint_seq)` high-water
+/// mark on load to prevent rollback to older snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthenticatedGovernanceSnapshot {
+    pub snapshot: TrustRegistrySnapshot,
+    pub snapshot_sha3_256: [u8; 32],
+    pub authority_signature: HybridSignatureBundle,
+}
+
+impl AuthenticatedGovernanceSnapshot {
+    pub fn canonical_payload(snapshot: &TrustRegistrySnapshot) -> [u8; 32] {
+        let bytes = serde_json::to_vec(snapshot).expect("snapshot serialization must succeed");
+        crate::task_commitment::sha3_256_bytes(&bytes)
+    }
+
+    pub fn seal(
+        registry: &TrustRegistry,
+        authority_key_id: impl Into<String>,
+        nonce: impl Into<String>,
+        expires_at: u64,
+        authority_kp: &crate::hybrid_auth::HybridKeyPair,
+    ) -> Result<Self, GovernanceError> {
+        let snapshot = registry.to_snapshot();
+        let snapshot_sha3_256 = Self::canonical_payload(&snapshot);
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-GOV-SNAPSHOT-V1");
+        enc.push_u64(snapshot.current_epoch);
+        enc.push_u64(snapshot.checkpoint_seq);
+        enc.push_bytes(&snapshot_sha3_256);
+        let payload = enc.finish();
+        let authority_signature = authority_kp.sign_protected(
+            authority_key_id,
+            snapshot.current_epoch,
+            nonce,
+            expires_at,
+            &payload,
+        )?;
+        Ok(Self {
+            snapshot,
+            snapshot_sha3_256,
+            authority_signature,
+        })
+    }
+
+    /// Verify integrity, hybrid PQ authority signature, and monotonic `(epoch, checkpoint_seq)`
+    /// against `min_epoch` and `min_checkpoint_seq` before restoring [`TrustRegistry`].
+    pub fn verify_and_restore(
+        &self,
+        min_epoch: u64,
+        min_checkpoint_seq: u64,
+        now_epoch_secs: u64,
+    ) -> Result<TrustRegistry, GovernanceError> {
+        if self.snapshot.current_epoch < min_epoch
+            || (self.snapshot.current_epoch == min_epoch
+                && self.snapshot.checkpoint_seq < min_checkpoint_seq)
+        {
+            return Err(GovernanceError::NonMonotonicEpoch {
+                current: min_epoch,
+                requested: self.snapshot.current_epoch,
+            });
+        }
+
+        let computed = Self::canonical_payload(&self.snapshot);
+        if computed != self.snapshot_sha3_256 {
+            return Err(GovernanceError::Crypto(
+                HybridAuthError::InvalidClassicalSignature,
+            ));
+        }
+
+        let registry = TrustRegistry::from_snapshot(self.snapshot.clone())?;
+        let mut enc = CanonicalEncoder::new(b"AMBIENT-VCP-V4-GOV-SNAPSHOT-V1");
+        enc.push_u64(self.snapshot.current_epoch);
+        enc.push_u64(self.snapshot.checkpoint_seq);
+        enc.push_bytes(&self.snapshot_sha3_256);
+        let payload = enc.finish();
+
+        registry.verify_authorized_action_stateless(
+            &self.authority_signature,
+            &payload,
+            Permission::AdmitTrustRoot,
+            now_epoch_secs,
+        )?;
+
+        Ok(registry)
     }
 }
 

@@ -8,7 +8,7 @@
 
 ## Executive Summary
 
-This report details the implementation of 11 major security and architecture enhancements to the Ambient AI VCP System. All changes have been successfully implemented, tested, and validated to meet production-grade security standards.
+This report originally documented historical February 2026 hardening work and has been superseded in v4.0.0 by the Phase 4A/4B qualification baseline in `docs/qualification/phase4b/FINAL_QUALIFICATION_REPORT.md`. Claims below reflect those targeted HTTP/API hardening controls rather than unconditional production security.
 
 ### Key Achievements
 - ✅ **100% Global JWT Enforcement** at middleware layer
@@ -653,11 +653,7 @@ All critical security and architecture enhancements have been successfully imple
 - **Hardened CORS** and security headers
 - **Enhanced database schema** for advanced features
 
-The codebase is ready for production deployment with zero compiler warnings and all tests passing.
+> **v4.0.0 Superseding Note:** For current cryptographic governance, telecommunications enforcement, proof-system qualification, and remaining security assumptions, refer to `docs/qualification/phase4b/FINAL_QUALIFICATION_REPORT.md`. This historical note must not be cited as unconditional production readiness.
 
----
-
-**Report Generated**: February 16, 2026  
-**Total Implementation Time**: ~4 hours  
-**Code Review**: Pending  
-**Deployment Status**: Ready for production
+**Report Generated**: February 16, 2026 (Updated qualification note: December 2026, v4.0.0)  
+**Deployment Status**: Engineering-qualified research platform (not unconditional production security)

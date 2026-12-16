@@ -518,4 +518,16 @@ impl ReplayGuard {
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
     }
+
+    pub fn entries(&self) -> Vec<(u64, String, String)> {
+        let mut out: Vec<_> = self.seen.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn from_entries(entries: Vec<(u64, String, String)>) -> Self {
+        Self {
+            seen: entries.into_iter().collect(),
+        }
+    }
 }

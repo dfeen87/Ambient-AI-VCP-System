@@ -51,6 +51,9 @@ jobs:
       - name: Run tests
         run: cargo test --verbose --all
       
+      - name: Run wasm-engine WasmEdge runtime feature tests
+        run: cargo test -p wasm-engine --features wasm-runtime --verbose
+      
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
       
@@ -92,27 +95,31 @@ jobs:
 
 
   migrations:
-    name: Migrations
+    name: Migrations and Live DB Integration
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_DB: ambient_vcp_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - name: Install WasmEdge (required for full workspace test build)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.13.4
+          echo "$HOME/.wasmedge/bin" >> $GITHUB_PATH
+          echo "WASMEDGE_DIR=$HOME/.wasmedge" >> $GITHUB_ENV
+          echo "WASMEDGE_INCLUDE_DIR=$HOME/.wasmedge/include" >> $GITHUB_ENV
+          echo "WASMEDGE_LIB_DIR=$HOME/.wasmedge/lib" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$HOME/.wasmedge/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Verify migrations apply
+      - name: Start native PostgreSQL service (avoids Docker Hub pull rate limits)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-client
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD 'postgres';"
+          sudo -u postgres createdb ambient_vcp_ci
+      - name: Verify migrations and execute live PostgreSQL integration tests
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/ambient_vcp_ci
-        run: cargo test -p api-server --test migration_sql_smoke -- --nocapture
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ambient_vcp_ci
+        run: |
+          cargo test -p api-server --test migration_sql_smoke -- --nocapture
+          cargo test -p api-server --test integration_test -- --test-threads=1 --nocapture

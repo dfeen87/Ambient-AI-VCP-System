@@ -230,6 +230,15 @@ pub struct TaskSubmission {
     pub wasm_module: Option<String>, // Base64 encoded WASM module
     pub inputs: serde_json::Value,
     pub requirements: TaskRequirements,
+    /// Optional explicit security profile (`"legacy_classical"` or `"protected_hybrid_pq"`).
+    #[serde(default)]
+    pub security_profile: Option<String>,
+    /// Optional circuit identifier (protected tasks reject legacy `"default"` circuits).
+    #[serde(default)]
+    pub circuit_id: Option<String>,
+    /// Required SHA3-256 verification key fingerprint for protected proof-required tasks.
+    #[serde(default)]
+    pub verification_key_fingerprint: Option<String>,
 }
 
 impl TaskSubmission {
@@ -698,8 +707,12 @@ pub struct NodeTaskResult {
     pub proof_data: Option<String>,
     /// Base64-encoded public inputs for the proof circuit.
     pub public_inputs: Option<String>,
-    /// Circuit identifier; defaults to `"default"` when omitted.
+    /// Circuit identifier; authoritative context is derived from task authorization.
     pub circuit_id: Option<String>,
+    /// Optional JSON-serialized `trust_governance::WorkerExecutionReceipt` attributing the worker,
+    /// task, input commitment, result commitment, and epoch.
+    #[serde(default)]
+    pub execution_receipt: Option<serde_json::Value>,
 }
 
 impl NodeTaskResult {

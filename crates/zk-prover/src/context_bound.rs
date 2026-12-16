@@ -1,20 +1,23 @@
 // Copyright (c) Don Michael Feeney Jr.
 // Licensed under the MIT License.
 
-//! Context-bound Groth16/BN254 verification and honest soundness qualification.
+//! Experimental commitment-consistency Groth16/BN254 verification and strict
+//! proof-system qualification (Phase 4B Gate F2).
 //!
-//! # Security Boundary & Honest Non-Claims
-//! - **Context & Output Binding:** Public inputs are independently derived from
-//!   `CanonicalTaskContext` and the submitted execution result bytes, rather than
-//!   trusted from the proof submitter.
-//! - **No WASM VM Arithmetization:** The Groth16 R1CS circuit below binds the
-//!   `(workload_digest, input_digest, result_digest, commitment_digest)` tuple to
-//!   the proof witness, NOT full WASM instruction-by-instruction execution.
-//!   Requests claiming [`ExecutionIntegrityClaim::FullWasmExecution`] are rejected.
+//! # Security Boundary & Explicit Non-Claims
+//! - **Commitment Consistency Only:** [`CommitmentConsistencyCircuit`] checks an algebraic
+//!   relation over public inputs derived independently from `CanonicalTaskContext` and the
+//!   submitted execution result bytes. Because the checked relation depends only on public
+//!   inputs, it can be satisfied using public information alone and does **NOT** establish
+//!   meaningful private witness knowledge, authentic execution, resource consumption, or
+//!   correct WASM execution.
+//! - **No Production Default Keys:** Deterministic test setup is isolated under
+//!   [`test_fixtures`] and is **never** instantiated via `Default` in production verifiers.
+//!   Verifiers fail closed unless an explicitly trusted verification key matching
+//!   `CanonicalTaskContext::verification_key_fingerprint` is configured.
 //! - **Not Post-Quantum Secure:** Groth16/BN254 relies on classical pairing and
 //!   discrete-logarithm hardness. Hybrid Ed25519 + ML-DSA-65 authorization does NOT
-//!   make Groth16 proofs post-quantum sound. Requests claiming
-//!   [`ExecutionIntegrityClaim::PostQuantumProofSoundness`] are rejected.
+//!   confer post-quantum soundness to Groth16 proofs.
 
 use crate::{ProvingKey, VerificationKey, ZKProof};
 use anyhow::Result;
@@ -28,24 +31,58 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_snark::SNARK;
 use ark_std::rand::SeedableRng;
 use blake2::{Blake2s256, Digest};
+use std::collections::HashMap;
 use thiserror::Error;
-use trust_governance::{CanonicalTaskCommitment, CanonicalTaskContext, ExecutionIntegrityClaim};
+use trust_governance::{
+    CanonicalTaskCommitment, CanonicalTaskContext, ExecutionIntegrityClaim, SecurityProfile,
+};
 
-pub const CONTEXT_BOUND_CIRCUIT_ID: &str = "context_bound_groth16_v1";
+pub const EXPERIMENTAL_COMMITMENT_CIRCUIT_ID: &str =
+    "experimental_commitment_consistency_groth16_v1";
+pub const CONTEXT_BOUND_CIRCUIT_ID: &str = EXPERIMENTAL_COMMITMENT_CIRCUIT_ID;
 pub const GROTH16_BN254_PROOF_SYSTEM: &str = "groth16-bn254";
+
+/// Returns `true` if `circuit_id` is an accepted Phase 4B experimental commitment-consistency circuit.
+/// Legacy `"default"` / `"execution_trace"` circuits are explicitly rejected for protected tasks.
+pub fn is_supported_commitment_circuit(circuit_id: &str) -> bool {
+    circuit_id == EXPERIMENTAL_COMMITMENT_CIRCUIT_ID || circuit_id == "context_bound_groth16_v1"
+}
+
+/// Canonical SHA3-256 hex fingerprint of a [`VerificationKey`].
+pub fn verification_key_fingerprint_hex(vk: &VerificationKey) -> String {
+    let mut hasher = sha3::Sha3_256::new();
+    hasher.update(b"AMBIENT-VCP-V4-VK-FP-V1");
+    hasher.update(&vk.key_data);
+    let digest: [u8; 32] = hasher.finalize().into();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ContextProofError {
     #[error("unsupported execution-integrity claim: {0}")]
     UnsupportedIntegrityClaim(String),
 
+    #[error("protected task requires ProtectedHybridPq security profile")]
+    UnsupportedSecurityProfile,
+
     #[error("missing required ZK proof")]
     MissingProof,
+
+    #[error("no trusted verification key configured for circuit '{circuit_id}' (fingerprint '{fingerprint}') — failing closed")]
+    MissingTrustedVerificationKey {
+        circuit_id: String,
+        fingerprint: String,
+    },
+
+    #[error(
+        "verification key fingerprint mismatch (expected '{expected}', configured '{actual}')"
+    )]
+    VerificationKeyFingerprintMismatch { expected: String, actual: String },
 
     #[error("authorization epoch mismatch (expected {expected}, got {actual})")]
     EpochMismatch { expected: u64, actual: u64 },
 
-    #[error("circuit identifier mismatch (expected '{expected}', got '{actual}')")]
+    #[error("circuit identifier mismatch or legacy circuit rejected (expected '{expected}', got '{actual}')")]
     CircuitMismatch { expected: String, actual: String },
 
     #[error("proof system mismatch (expected '{expected}', got '{actual}')")]
@@ -125,19 +162,20 @@ fn legacy_hash_to_field(data: &[u8]) -> Fr {
     fe
 }
 
-/// Context-bound Groth16 R1CS circuit with 4 enforced public inputs and explicit
-/// linear witness consistency constraints.
+/// Experimental commitment-consistency Groth16 R1CS circuit.
+///
+/// Checks only algebraic consistency across the 4 public commitment field elements.
+/// Does NOT establish private witness knowledge, authentic execution, resource usage,
+/// or correct WASM execution.
 #[derive(Clone)]
-struct ContextBoundCircuit {
+struct CommitmentConsistencyCircuit {
     workload_digest: Option<Fr>,
     input_digest: Option<Fr>,
     result_digest: Option<Fr>,
     commitment_digest: Option<Fr>,
-    execution_time_ms: Option<Fr>,
-    gas_used: Option<Fr>,
 }
 
-impl ConstraintSynthesizer<Fr> for ContextBoundCircuit {
+impl ConstraintSynthesizer<Fr> for CommitmentConsistencyCircuit {
     fn generate_constraints(self, cs: ConstraintSystemRef<Fr>) -> Result<(), SynthesisError> {
         let workload_var = FpVar::new_input(cs.clone(), || {
             self.workload_digest
@@ -154,14 +192,7 @@ impl ConstraintSynthesizer<Fr> for ContextBoundCircuit {
                 .ok_or(SynthesisError::AssignmentMissing)
         })?;
 
-        let witness_time = FpVar::new_witness(cs.clone(), || {
-            self.execution_time_ms
-                .ok_or(SynthesisError::AssignmentMissing)
-        })?;
-        let witness_gas = FpVar::new_witness(cs.clone(), || {
-            self.gas_used.ok_or(SynthesisError::AssignmentMissing)
-        })?;
-        let witness_aggregate = FpVar::new_witness(cs, || {
+        let public_sum_check = FpVar::new_witness(cs, || {
             let w = self
                 .workload_digest
                 .ok_or(SynthesisError::AssignmentMissing)?;
@@ -176,72 +207,44 @@ impl ConstraintSynthesizer<Fr> for ContextBoundCircuit {
         })?;
 
         let public_sum = &workload_var + &input_var + &result_var + &commitment_var;
-        witness_aggregate.enforce_equal(&public_sum)?;
-
-        // Bind non-negative resource witnesses cleanly to avoid dead witness elimination.
-        let _resource_sum = &witness_time + &witness_gas;
-
+        public_sum_check.enforce_equal(&public_sum)?;
         Ok(())
     }
 }
 
-/// Prover for [`CONTEXT_BOUND_CIRCUIT_ID`] (`context_bound_groth16_v1`).
-pub struct ContextBoundProofProver {
+/// Prover for the experimental commitment-consistency Groth16 demonstration circuit.
+///
+/// Requires explicit key material via [`CommitmentConsistencyProver::new`]; no insecure
+/// default ceremony setup is implemented.
+pub struct CommitmentConsistencyProver {
     proving_key: ArkProvingKey<Bn254>,
     verification_key: VerificationKey,
+    vk_fingerprint: String,
 }
 
-impl ContextBoundProofProver {
+impl CommitmentConsistencyProver {
     pub fn new(proving_key: ProvingKey, verification_key: VerificationKey) -> Result<Self> {
         let ark_pk = ArkProvingKey::<Bn254>::deserialize_compressed(&proving_key.key_data[..])
-            .map_err(|e| anyhow::anyhow!("Failed to deserialize context-bound PK: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Failed to deserialize commitment-consistency PK: {e}"))?;
+        let vk_fingerprint = verification_key_fingerprint_hex(&verification_key);
         Ok(Self {
             proving_key: ark_pk,
             verification_key,
+            vk_fingerprint,
         })
-    }
-
-    /// Generate a deterministic circuit-specific setup keypair (suitable for unit/integration tests
-    /// and explicitly isolated from production ceremony keys).
-    pub fn setup_for_testing() -> (ProvingKey, VerificationKey) {
-        Self::setup_with_seed_for_testing(0x4A_0001)
-    }
-
-    pub fn setup_with_seed_for_testing(seed: u64) -> (ProvingKey, VerificationKey) {
-        let rng = &mut ark_std::rand::rngs::StdRng::seed_from_u64(seed);
-        let circuit = ContextBoundCircuit {
-            workload_digest: Some(Fr::from(1u64)),
-            input_digest: Some(Fr::from(2u64)),
-            result_digest: Some(Fr::from(3u64)),
-            commitment_digest: Some(Fr::from(4u64)),
-            execution_time_ms: Some(Fr::from(10u64)),
-            gas_used: Some(Fr::from(100u64)),
-        };
-        let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(circuit, rng)
-            .expect("context-bound Groth16 setup must succeed");
-
-        let mut pk_data = Vec::new();
-        pk.serialize_compressed(&mut pk_data)
-            .expect("PK serialization must succeed");
-        let mut vk_data = Vec::new();
-        vk.serialize_compressed(&mut vk_data)
-            .expect("VK serialization must succeed");
-
-        (
-            ProvingKey { key_data: pk_data },
-            VerificationKey { key_data: vk_data },
-        )
     }
 
     pub fn verification_key(&self) -> &VerificationKey {
         &self.verification_key
     }
 
+    pub fn vk_fingerprint(&self) -> &str {
+        &self.vk_fingerprint
+    }
+
     pub fn generate_proof(
         &self,
         commitment: &CanonicalTaskCommitment,
-        execution_time_ms: u64,
-        gas_used: u64,
         rng_seed: u64,
     ) -> Result<ZKProof> {
         let workload_fe = digest_to_field_element(&commitment.context.workload_digest);
@@ -249,13 +252,11 @@ impl ContextBoundProofProver {
         let result_fe = digest_to_field_element(&commitment.result_digest);
         let commitment_fe = digest_to_field_element(&commitment.commitment_digest);
 
-        let circuit = ContextBoundCircuit {
+        let circuit = CommitmentConsistencyCircuit {
             workload_digest: Some(workload_fe),
             input_digest: Some(input_fe),
             result_digest: Some(result_fe),
             commitment_digest: Some(commitment_fe),
-            execution_time_ms: Some(Fr::from(execution_time_ms)),
-            gas_used: Some(Fr::from(gas_used)),
         };
 
         let rng = &mut ark_std::rand::rngs::StdRng::seed_from_u64(rng_seed);
@@ -274,37 +275,49 @@ impl ContextBoundProofProver {
     }
 }
 
-impl Default for ContextBoundProofProver {
-    fn default() -> Self {
-        let (pk, vk) = Self::setup_for_testing();
-        Self::new(pk, vk).expect("default ContextBoundProofProver setup must succeed")
-    }
-}
-
-/// Verifier for [`CONTEXT_BOUND_CIRCUIT_ID`] that NEVER trusts submitter-supplied public inputs.
-pub struct ContextBoundProofVerifier {
+/// Verifier for experimental commitment-consistency proofs.
+///
+/// Always requires an explicitly trusted [`VerificationKey`] via
+/// [`CommitmentConsistencyVerifier::from_trusted_vk`] and checks that its SHA3-256
+/// fingerprint matches `CanonicalTaskContext::verification_key_fingerprint`.
+#[derive(Clone)]
+pub struct CommitmentConsistencyVerifier {
     verification_key: ArkVerifyingKey<Bn254>,
+    vk_fingerprint: String,
 }
 
-impl ContextBoundProofVerifier {
-    pub fn new(verification_key: VerificationKey) -> Result<Self> {
+impl CommitmentConsistencyVerifier {
+    pub fn from_trusted_vk(verification_key: &VerificationKey) -> Result<Self> {
         let ark_vk =
             ArkVerifyingKey::<Bn254>::deserialize_compressed(&verification_key.key_data[..])
-                .map_err(|e| anyhow::anyhow!("Failed to deserialize context-bound VK: {e}"))?;
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to deserialize trusted commitment-consistency VK: {e}")
+                })?;
+        let vk_fingerprint = verification_key_fingerprint_hex(verification_key);
         Ok(Self {
             verification_key: ark_vk,
+            vk_fingerprint,
         })
     }
 
-    /// Check whether this Groth16/BN254 verifier can substantiate `claim`.
+    pub fn vk_fingerprint(&self) -> &str {
+        &self.vk_fingerprint
+    }
+
+    /// Check whether this verifier can substantiate `claim`.
     pub fn validate_supported_claim(
         claim: ExecutionIntegrityClaim,
     ) -> std::result::Result<(), ContextProofError> {
         match claim {
-            ExecutionIntegrityClaim::ContextCommittedProof => Ok(()),
+            ExecutionIntegrityClaim::CommitmentConsistencyOnly => Ok(()),
+            ExecutionIntegrityClaim::AuthenticResourceConsumption => Err(
+                ContextProofError::UnsupportedIntegrityClaim(
+                    "Experimental commitment-consistency circuit does not prove private witness knowledge or authentic resource consumption".to_string(),
+                ),
+            ),
             ExecutionIntegrityClaim::FullWasmExecution => Err(
                 ContextProofError::UnsupportedIntegrityClaim(
-                    "Groth16 context-bound circuit proves knowledge of matching task/result commitment inputs, not full WASM VM execution integrity".to_string(),
+                    "Groth16 commitment-consistency circuit checks public commitment algebra only, not full WASM VM execution correctness".to_string(),
                 ),
             ),
             ExecutionIntegrityClaim::PostQuantumProofSoundness => Err(
@@ -316,7 +329,7 @@ impl ContextBoundProofVerifier {
     }
 
     /// Independently derive expected public inputs from `(authorized_context, submitted_result_bytes)`
-    /// and verify `proof` against those derived inputs.
+    /// and verify `proof` against those derived inputs using this trusted verification key.
     pub fn verify_against_context(
         &self,
         authorized_context: &CanonicalTaskContext,
@@ -326,6 +339,17 @@ impl ContextBoundProofVerifier {
         expected_epoch: u64,
     ) -> std::result::Result<CanonicalTaskCommitment, ContextProofError> {
         Self::validate_supported_claim(claim)?;
+
+        if authorized_context.security_profile != SecurityProfile::ProtectedHybridPq {
+            return Err(ContextProofError::UnsupportedSecurityProfile);
+        }
+
+        if authorized_context.verification_key_fingerprint != self.vk_fingerprint {
+            return Err(ContextProofError::VerificationKeyFingerprintMismatch {
+                expected: authorized_context.verification_key_fingerprint.clone(),
+                actual: self.vk_fingerprint.clone(),
+            });
+        }
 
         if proof.proof_data.is_empty() {
             return Err(ContextProofError::MissingProof);
@@ -338,8 +362,8 @@ impl ContextBoundProofVerifier {
             });
         }
 
-        if proof.circuit_id != authorized_context.circuit_id
-            || proof.circuit_id != CONTEXT_BOUND_CIRCUIT_ID
+        if !is_supported_commitment_circuit(&authorized_context.circuit_id)
+            || proof.circuit_id != authorized_context.circuit_id
         {
             return Err(ContextProofError::CircuitMismatch {
                 expected: authorized_context.circuit_id.clone(),
@@ -384,62 +408,143 @@ impl ContextBoundProofVerifier {
     }
 }
 
-impl Default for ContextBoundProofVerifier {
-    fn default() -> Self {
-        let prover = ContextBoundProofProver::default();
-        Self::new(prover.verification_key().clone())
-            .expect("default ContextBoundProofVerifier setup must succeed")
+/// Registry of explicitly trusted, circuit-specific verification keys.
+///
+/// Fails closed whenever a requested `(circuit_id, vk_fingerprint)` is missing.
+#[derive(Default, Clone)]
+pub struct TrustedVerificationKeyStore {
+    keys: HashMap<(String, String), CommitmentConsistencyVerifier>,
+}
+
+impl TrustedVerificationKeyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_trusted_vk(
+        &mut self,
+        circuit_id: impl Into<String>,
+        vk: &VerificationKey,
+    ) -> Result<String> {
+        let circuit_id = circuit_id.into();
+        if !is_supported_commitment_circuit(&circuit_id) {
+            anyhow::bail!("refusing to register unsupported/legacy circuit_id '{circuit_id}'");
+        }
+        let verifier = CommitmentConsistencyVerifier::from_trusted_vk(vk)?;
+        let fp = verifier.vk_fingerprint().to_string();
+        self.keys.insert((circuit_id, fp.clone()), verifier);
+        Ok(fp)
+    }
+
+    pub fn get(
+        &self,
+        circuit_id: &str,
+        vk_fingerprint: &str,
+    ) -> std::result::Result<&CommitmentConsistencyVerifier, ContextProofError> {
+        self.keys
+            .get(&(circuit_id.to_string(), vk_fingerprint.to_string()))
+            .ok_or_else(|| ContextProofError::MissingTrustedVerificationKey {
+                circuit_id: circuit_id.to_string(),
+                fingerprint: vk_fingerprint.to_string(),
+            })
+    }
+}
+
+/// Deterministic setup helpers strictly isolated for tests and reproducible local experiments.
+///
+/// **SECURITY WARNING:** Never use keys generated by this module in production deployments.
+pub mod test_fixtures {
+    use super::*;
+
+    pub fn insecure_test_setup_with_seed(seed: u64) -> (ProvingKey, VerificationKey, String) {
+        let rng = &mut ark_std::rand::rngs::StdRng::seed_from_u64(seed);
+        let circuit = CommitmentConsistencyCircuit {
+            workload_digest: Some(Fr::from(1u64)),
+            input_digest: Some(Fr::from(2u64)),
+            result_digest: Some(Fr::from(3u64)),
+            commitment_digest: Some(Fr::from(4u64)),
+        };
+        let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(circuit, rng)
+            .expect("test Groth16 setup must succeed");
+
+        let mut pk_data = Vec::new();
+        pk.serialize_compressed(&mut pk_data)
+            .expect("PK serialization must succeed");
+        let mut vk_data = Vec::new();
+        vk.serialize_compressed(&mut vk_data)
+            .expect("VK serialization must succeed");
+
+        let pk = ProvingKey { key_data: pk_data };
+        let vk = VerificationKey { key_data: vk_data };
+        let fp = verification_key_fingerprint_hex(&vk);
+        (pk, vk, fp)
+    }
+
+    pub fn insecure_test_prover_and_verifier() -> (
+        CommitmentConsistencyProver,
+        CommitmentConsistencyVerifier,
+        String,
+    ) {
+        let (pk, vk, fp) = insecure_test_setup_with_seed(0x4B_0001);
+        let prover = CommitmentConsistencyProver::new(pk, vk.clone())
+            .expect("test prover construction must succeed");
+        let verifier = CommitmentConsistencyVerifier::from_trusted_vk(&vk)
+            .expect("test verifier construction must succeed");
+        (prover, verifier, fp)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_fixtures::{insecure_test_prover_and_verifier, insecure_test_setup_with_seed};
     use super::*;
     use trust_governance::sha3_256_bytes;
 
-    fn sample_context(task_id: &str, epoch: u64) -> CanonicalTaskContext {
+    fn sample_context(task_id: &str, epoch: u64, vk_fp: &str) -> CanonicalTaskContext {
         CanonicalTaskContext {
             task_id: task_id.to_string(),
+            security_profile: SecurityProfile::ProtectedHybridPq,
             workload_digest: sha3_256_bytes(b"wasm-module-v1"),
             input_digest: sha3_256_bytes(b"input-payload"),
             execution_policy: "strict-wasm".to_string(),
             authorization_epoch: epoch,
             proof_system: GROTH16_BN254_PROOF_SYSTEM.to_string(),
-            circuit_id: CONTEXT_BOUND_CIRCUIT_ID.to_string(),
+            circuit_id: EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string(),
+            verification_key_fingerprint: vk_fp.to_string(),
         }
     }
 
     #[test]
-    fn context_bound_proof_verifies_legitimate_and_rejects_substitutions() {
-        let prover = ContextBoundProofProver::default();
-        let verifier = ContextBoundProofVerifier::default();
+    fn commitment_consistency_verifies_legitimate_and_rejects_substitutions_and_unsupported_claims()
+    {
+        let (prover, verifier, fp) = insecure_test_prover_and_verifier();
 
-        let ctx_a = sample_context("task-a", 1);
+        let ctx_a = sample_context("task-a", 1, &fp);
         let result_a = b"result-bytes-42";
         let commitment_a = ctx_a.commit_with_result(result_a);
-        let proof_a = prover.generate_proof(&commitment_a, 12, 250, 7).unwrap();
+        let proof_a = prover.generate_proof(&commitment_a, 7).unwrap();
 
-        // Legitimate verification succeeds
+        // Legitimate commitment-consistency verification succeeds
         let verified = verifier
             .verify_against_context(
                 &ctx_a,
                 result_a,
                 &proof_a,
-                ExecutionIntegrityClaim::ContextCommittedProof,
+                ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                 1,
             )
             .unwrap();
         assert_eq!(verified, commitment_a);
 
         // Unrelated task substitution rejected
-        let ctx_b = sample_context("task-b", 1);
+        let ctx_b = sample_context("task-b", 1, &fp);
         assert_eq!(
             verifier
                 .verify_against_context(
                     &ctx_b,
                     result_a,
                     &proof_a,
-                    ExecutionIntegrityClaim::ContextCommittedProof,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                     1,
                 )
                 .unwrap_err(),
@@ -453,24 +558,23 @@ mod tests {
                     &ctx_a,
                     b"tampered-result",
                     &proof_a,
-                    ExecutionIntegrityClaim::ContextCommittedProof,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                     1,
                 )
                 .unwrap_err(),
             ContextProofError::PublicInputsMismatch
         );
 
-        // Even if attacker strips proof.public_inputs so the mismatch check doesn't short-circuit,
-        // Groth16 cryptographic verification against independently derived inputs still rejects!
-        let mut stripped_proof = proof_a.clone();
-        stripped_proof.public_inputs.clear();
+        // Even with cleared proof.public_inputs, Groth16 verification against independently derived inputs fails
+        let mut stripped = proof_a.clone();
+        stripped.public_inputs.clear();
         assert_eq!(
             verifier
                 .verify_against_context(
                     &ctx_a,
                     b"tampered-result",
-                    &stripped_proof,
-                    ExecutionIntegrityClaim::ContextCommittedProof,
+                    &stripped,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                     1,
                 )
                 .unwrap_err(),
@@ -484,7 +588,7 @@ mod tests {
                     &ctx_a,
                     result_a,
                     &proof_a,
-                    ExecutionIntegrityClaim::ContextCommittedProof,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                     2,
                 )
                 .unwrap_err(),
@@ -494,30 +598,60 @@ mod tests {
             }
         ));
 
-        // Unsupported execution-integrity claims rejected honestly
+        // Legacy circuit rejected for protected tasks
+        let mut legacy_ctx = ctx_a.clone();
+        legacy_ctx.circuit_id = "default".to_string();
         assert!(matches!(
             verifier
+                .verify_against_context(
+                    &legacy_ctx,
+                    result_a,
+                    &proof_a,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
+                    1,
+                )
+                .unwrap_err(),
+            ContextProofError::CircuitMismatch { .. }
+        ));
+
+        // Wrong trusted VK fingerprint rejected (fail closed)
+        let (_pk2, vk2, _fp2) = insecure_test_setup_with_seed(0x9999);
+        let other_verifier = CommitmentConsistencyVerifier::from_trusted_vk(&vk2).unwrap();
+        assert!(matches!(
+            other_verifier
                 .verify_against_context(
                     &ctx_a,
                     result_a,
                     &proof_a,
-                    ExecutionIntegrityClaim::FullWasmExecution,
+                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
                     1,
                 )
                 .unwrap_err(),
-            ContextProofError::UnsupportedIntegrityClaim(_)
+            ContextProofError::VerificationKeyFingerprintMismatch { .. }
         ));
+
+        // Missing trusted VK in store fails closed
+        let empty_store = TrustedVerificationKeyStore::new();
         assert!(matches!(
-            verifier
-                .verify_against_context(
-                    &ctx_a,
-                    result_a,
-                    &proof_a,
-                    ExecutionIntegrityClaim::PostQuantumProofSoundness,
-                    1,
-                )
-                .unwrap_err(),
-            ContextProofError::UnsupportedIntegrityClaim(_)
+            empty_store
+                .get(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, &fp)
+                .err()
+                .unwrap(),
+            ContextProofError::MissingTrustedVerificationKey { .. }
         ));
+
+        // Unsupported execution-integrity claims rejected
+        for unsupported in [
+            ExecutionIntegrityClaim::AuthenticResourceConsumption,
+            ExecutionIntegrityClaim::FullWasmExecution,
+            ExecutionIntegrityClaim::PostQuantumProofSoundness,
+        ] {
+            assert!(matches!(
+                verifier
+                    .verify_against_context(&ctx_a, result_a, &proof_a, unsupported, 1)
+                    .unwrap_err(),
+                ContextProofError::UnsupportedIntegrityClaim(_)
+            ));
+        }
     }
 }

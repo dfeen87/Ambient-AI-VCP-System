@@ -1,8 +1,14 @@
-# Zero-Knowledge Proofs - Production Implementation
+# Zero-Knowledge Proofs — Engineering-Qualified Research Implementation
 
 ## Overview
 
-The Ambient AI VCP System now features **production-ready zero-knowledge proofs** using the Groth16 proof system on the BN254 elliptic curve. This replaces the previous placeholder implementation with real cryptographic verification.
+The Ambient AI VCP System includes classical Groth16 zero-knowledge proof verification over the BN254 curve alongside an experimental `CommitmentConsistencyCircuit` (`experimental_commitment_consistency_groth16_v1`) that checks algebraic consistency over canonical task/result commitments.
+
+> [!IMPORTANT]
+> **Security & Soundness Boundaries (v4.0.0):**
+> - **Commitment Consistency Only (`experimental_commitment_consistency_groth16_v1`):** Checks public commitment algebraic consistency derived independently from `CanonicalTaskContext` and submitted result bytes. It does **not** prove private witness knowledge, authentic execution, resource consumption, or correct WASM execution.
+> - **No Production Default Ceremony Keys:** Deterministic fixtures under `zk_prover::test_fixtures` are isolated to tests/experiments; production verifiers require explicitly configured trusted verification keys (`TrustedVerificationKeyStore`) matching the persisted `verification_key_fingerprint` and fail closed otherwise.
+> - **Classical Security Only:** Groth16/BN254 relies on classical pairing/discrete-log assumptions. Combining tasks with hybrid Ed25519 + ML-DSA-65 authorization does **not** confer post-quantum proof soundness.
 
 ## Implementation Details
 
@@ -272,4 +278,4 @@ fn hash_to_field(data: &[u8]) -> Fr {
 
 ---
 
-**Status**: ✅ Production-Ready | **Version**: 1.0.0 | **Last Updated**: February 2026
+**Status**: Engineering-Qualified Experimental Subsystem | **Version**: 4.0.0 | **Last Updated**: December 2026

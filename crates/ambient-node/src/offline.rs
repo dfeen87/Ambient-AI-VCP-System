@@ -1,6 +1,10 @@
 // Copyright (c) Don Michael Feeney Jr.
 // Licensed under the MIT License.
 
+pub use crate::policy_enforcement::{
+    parse_endpoint, EgressRule, IpCidr, ParsedEndpoint, PolicyEnforcementError, Protocol,
+    StructuredEgressPolicy,
+};
 use ring::signature::{self, KeyPair};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -10,19 +14,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use trust_governance::{
-    CanonicalEncoder, CredentialEnrollment, HybridAuthError, HybridKeyPair, HybridSignatureBundle,
-    Permission, SecurityProfile, TrustRegistry, DOMAIN_HYBRID_PEER_SYNC_V1,
-    DOMAIN_HYBRID_SESSION_LEASE_V1,
+    AuthenticatedGovernanceSnapshot, CanonicalEncoder, CredentialEnrollment, GovernanceError,
+    HybridAuthError, HybridKeyPair, HybridSignatureBundle, Permission, SecurityProfile,
+    TrustRegistry, DOMAIN_HYBRID_PEER_SYNC_V1, DOMAIN_HYBRID_SESSION_LEASE_V1,
 };
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum Protocol {
-    Tcp,
-    Udp,
-    Http,
-    Https,
-    Quic,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionLeaseClaims {
@@ -98,17 +93,125 @@ pub fn egress_policy_canonical_digest_hex(policy: &EgressPolicy) -> String {
         .collect()
 }
 
-/// Protected Phase 4A session lease claims bound to authorization epoch, nonce,
-/// and canonical egress policy digest.
+/// Convert a legacy [`EgressPolicy`] into a [`StructuredEgressPolicy`] for strict
+/// label-boundary and port/protocol enforcement in protected mode.
+///
+/// Rejects ambiguous entries that cannot be parsed as a canonical URL, host:port, or CIDR.
+pub fn egress_policy_to_structured(
+    policy: &EgressPolicy,
+) -> Result<StructuredEgressPolicy, &'static str> {
+    let mut rules = Vec::new();
+    for raw in &policy.allowed_destinations {
+        let trimmed = raw.trim();
+        if let Ok(cidr) = IpCidr::parse(trimmed) {
+            rules.push(EgressRule::IpCidr {
+                cidr,
+                ports: vec![],
+                protocols: vec![],
+            });
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+        {
+            let default_port = if trimmed.starts_with("https://") {
+                443
+            } else {
+                80
+            };
+            let proto = if trimmed.starts_with("https://") {
+                Protocol::Https
+            } else {
+                Protocol::Http
+            };
+            let host_part = rest.split('/').next().unwrap_or("");
+            if host_part.starts_with("*.") {
+                rules.push(EgressRule::DomainBoundary {
+                    pattern: host_part.to_string(),
+                    ports: vec![default_port],
+                    protocols: vec![proto, Protocol::Tcp],
+                });
+            } else if let Ok(parsed) = parse_endpoint(trimmed, proto) {
+                rules.push(EgressRule::ExactHost {
+                    host: parsed.canonical_host,
+                    ports: vec![parsed.port],
+                    protocols: vec![proto, Protocol::Tcp],
+                });
+            } else {
+                return Err("malformed destination rule in egress policy");
+            }
+            continue;
+        }
+        if trimmed.starts_with("*.") {
+            rules.push(EgressRule::DomainBoundary {
+                pattern: trimmed.to_string(),
+                ports: vec![],
+                protocols: vec![],
+            });
+            continue;
+        }
+        if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+            if let Ok(port) = port_part.parse::<u16>() {
+                if port == 0 {
+                    return Err("egress policy rule port must be > 0");
+                }
+                rules.push(EgressRule::ExactHost {
+                    host: host_part.to_string(),
+                    ports: vec![port],
+                    protocols: vec![],
+                });
+                continue;
+            }
+        }
+        // Bare hostname or IP without explicit port
+        rules.push(EgressRule::ExactHost {
+            host: trimmed.to_string(),
+            ports: vec![],
+            protocols: vec![],
+        });
+    }
+
+    Ok(StructuredEgressPolicy {
+        id: policy.id.clone(),
+        rules,
+        deny_cidrs: Vec::new(),
+        enforce_resolved_ip_check: false,
+    })
+}
+
+/// Revocation and offline freshness classification (Phase 4B Gate F4).
+///
+/// Explicitly distinguishes locally known revocations from bounded offline validity
+/// windows where remote revocation updates cannot be received during a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RevocationFreshnessStatus {
+    /// Credential is active in the current local epoch and within both `expires_at`
+    /// and `offline_freshness_deadline`.
+    FreshLocallyVerified,
+    /// Credential or session is known locally to be revoked or superseded by epoch change.
+    LocallyKnownRevoked,
+    /// Offline freshness window elapsed without refreshed governance checkpoint; fail closed.
+    OfflineWindowExpiredPartitioned,
+}
+
+/// Protected Phase 4B session lease claims bound to subject, audience, service scope,
+/// authorization epoch, nonce, bounded offline freshness deadline, and canonical policy digest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProtectedSessionLeaseClaims {
     pub session_id: String,
+    pub subject_node_id: String,
+    pub audience: String,
+    pub service_scope: String,
     pub egress_policy_id: String,
     pub egress_policy_digest: [u8; 32],
     pub authorization_epoch: u64,
     pub nonce: String,
     pub issued_at: u64,
     pub expires_at: u64,
+    /// Maximum timestamp up to which offline operation is permitted without renewed
+    /// governance freshness (bounded offline authorization; never claims instant global revocation).
+    pub offline_freshness_deadline: u64,
     pub max_duration_secs: u64,
     pub max_bandwidth_mbps: u64,
     pub allowed_protocols: Vec<Protocol>,
@@ -118,12 +221,16 @@ impl ProtectedSessionLeaseClaims {
     pub fn canonical_payload(&self) -> Vec<u8> {
         let mut enc = CanonicalEncoder::new(DOMAIN_HYBRID_SESSION_LEASE_V1);
         enc.push_str(&self.session_id);
+        enc.push_str(&self.subject_node_id);
+        enc.push_str(&self.audience);
+        enc.push_str(&self.service_scope);
         enc.push_str(&self.egress_policy_id);
         enc.push_bytes(&self.egress_policy_digest);
         enc.push_u64(self.authorization_epoch);
         enc.push_str(&self.nonce);
         enc.push_u64(self.issued_at);
         enc.push_u64(self.expires_at);
+        enc.push_u64(self.offline_freshness_deadline);
         enc.push_u64(self.max_duration_secs);
         enc.push_u64(self.max_bandwidth_mbps);
         enc.push_u64(self.allowed_protocols.len() as u64);
@@ -134,7 +241,7 @@ impl ProtectedSessionLeaseClaims {
     }
 }
 
-/// Protected Phase 4A session lease carrying conjunctive Ed25519 + ML-DSA-65 authorization.
+/// Protected Phase 4B session lease carrying conjunctive Ed25519 + ML-DSA-65 authorization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProtectedSessionLease {
     pub claims: ProtectedSessionLeaseClaims,
@@ -163,6 +270,15 @@ impl ProtectedSessionLease {
         registry: &mut TrustRegistry,
         now_epoch_secs: u64,
     ) -> Result<(), &'static str> {
+        if self.claims.subject_node_id.is_empty()
+            || self.claims.audience.is_empty()
+            || self.claims.service_scope.is_empty()
+        {
+            return Err("protected lease missing subject, audience, or service_scope binding");
+        }
+        if now_epoch_secs >= self.claims.offline_freshness_deadline {
+            return Err("protected lease offline freshness window expired (fail closed)");
+        }
         if self.claims.authorization_epoch != registry.current_epoch() {
             return Err("cross-epoch protected lease rejected");
         }
@@ -189,10 +305,12 @@ impl ProtectedSessionLease {
 pub struct LocalPolicyCache {
     pub allowed_protocols: HashSet<Protocol>,
     pub egress_policies: HashMap<String, EgressPolicy>,
+    pub structured_policies: HashMap<String, StructuredEgressPolicy>,
     pub verification_keys: HashMap<String, Vec<u8>>,
     pub lease_metadata: HashMap<String, SessionLeaseClaims>,
     pub security_profile: SecurityProfile,
     pub trust_registry: Option<TrustRegistry>,
+    pub applied_sync_digests: HashSet<(u64, String, [u8; 32])>,
     offline_read_only: bool,
 }
 
@@ -201,26 +319,30 @@ impl Default for LocalPolicyCache {
         Self {
             allowed_protocols: HashSet::new(),
             egress_policies: HashMap::new(),
+            structured_policies: HashMap::new(),
             verification_keys: HashMap::new(),
             lease_metadata: HashMap::new(),
             security_profile: SecurityProfile::LegacyClassical,
             trust_registry: None,
+            applied_sync_digests: HashSet::new(),
             offline_read_only: false,
         }
     }
 }
 
 impl LocalPolicyCache {
-    /// Construct a policy cache configured for the Phase 4A [`SecurityProfile::ProtectedHybridPq`]
-    /// profile backed by a governed [`TrustRegistry`].
+    /// Construct a policy cache configured for [`SecurityProfile::ProtectedHybridPq`]
+    /// backed by a governed [`TrustRegistry`].
     pub fn new_protected(trust_registry: TrustRegistry) -> Self {
         Self {
             allowed_protocols: HashSet::new(),
             egress_policies: HashMap::new(),
+            structured_policies: HashMap::new(),
             verification_keys: HashMap::new(),
             lease_metadata: HashMap::new(),
             security_profile: SecurityProfile::ProtectedHybridPq,
             trust_registry: Some(trust_registry),
+            applied_sync_digests: HashSet::new(),
             offline_read_only: false,
         }
     }
@@ -233,15 +355,39 @@ impl LocalPolicyCache {
         if self.offline_read_only {
             return Err("cache is read-only in offline mode");
         }
-        let version = self.trust_registry.as_ref().map(|_| 1u64).unwrap_or(1u64);
+        if self.security_profile == SecurityProfile::ProtectedHybridPq {
+            let structured = egress_policy_to_structured(&policy)?;
+            if let Some(registry) = self.trust_registry.as_mut() {
+                let digest_hex = egress_policy_canonical_digest_hex(&policy);
+                let epoch = registry.current_epoch();
+                registry
+                    .reconcile_policy_version(&policy.id, 1, &digest_hex, epoch)
+                    .map_err(|_| "policy version conflict in trust registry")?;
+            }
+            self.structured_policies
+                .insert(policy.id.clone(), structured);
+        }
+        self.egress_policies.insert(policy.id.clone(), policy);
+        Ok(())
+    }
+
+    /// Upsert a structured telecommunications egress policy with explicit rules and CIDR controls.
+    pub fn upsert_structured_policy(
+        &mut self,
+        policy: StructuredEgressPolicy,
+        version: u64,
+    ) -> Result<(), &'static str> {
+        if self.offline_read_only {
+            return Err("cache is read-only in offline mode");
+        }
         if let Some(registry) = self.trust_registry.as_mut() {
-            let digest_hex = egress_policy_canonical_digest_hex(&policy);
+            let digest_hex = policy.canonical_digest_hex();
             let epoch = registry.current_epoch();
             registry
                 .reconcile_policy_version(&policy.id, version, &digest_hex, epoch)
                 .map_err(|_| "policy version conflict in trust registry")?;
         }
-        self.egress_policies.insert(policy.id.clone(), policy);
+        self.structured_policies.insert(policy.id.clone(), policy);
         Ok(())
     }
 
@@ -440,6 +586,11 @@ impl BackhaulMonitor for StaticBackhaulMonitor {
 pub struct ActiveSession {
     pub lease: SessionLease,
     pub security_profile: SecurityProfile,
+    pub signer_key_id: Option<String>,
+    pub subject_node_id: Option<String>,
+    pub audience: Option<String>,
+    pub service_scope: Option<String>,
+    pub offline_freshness_deadline: Option<u64>,
     pub authorization_epoch: Option<u64>,
     pub egress_policy_digest: Option<[u8; 32]>,
     pub started_at: u64,
@@ -452,6 +603,7 @@ pub struct LocalSessionManager {
     pub state: NodeState,
     pub cache: LocalPolicyCache,
     pub audit_queue: PersistentAuditQueue,
+    pub node_identity: Option<String>,
     sessions: HashMap<String, ActiveSession>,
 }
 
@@ -461,8 +613,15 @@ impl LocalSessionManager {
             state: NodeState::OnlineControlPlane,
             cache,
             audit_queue,
+            node_identity: None,
             sessions: HashMap::new(),
         }
+    }
+
+    /// Bind this node's local identity for strict audience verification on protected leases.
+    pub fn with_node_identity(mut self, node_id: impl Into<String>) -> Self {
+        self.node_identity = Some(node_id.into());
+        self
     }
 
     pub fn refresh_state<M: BackhaulMonitor>(
@@ -537,6 +696,11 @@ impl LocalSessionManager {
             ActiveSession {
                 lease: lease.clone(),
                 security_profile: SecurityProfile::LegacyClassical,
+                signer_key_id: Some(lease.key_id.clone()),
+                subject_node_id: None,
+                audience: None,
+                service_scope: None,
+                offline_freshness_deadline: None,
                 authorization_epoch: None,
                 egress_policy_digest: None,
                 started_at: now,
@@ -554,14 +718,16 @@ impl LocalSessionManager {
         Ok(())
     }
 
-    /// Activate an offline session under the Phase 4A [`SecurityProfile::ProtectedHybridPq`] profile.
+    /// Activate an offline session under the Phase 4B [`SecurityProfile::ProtectedHybridPq`] profile.
     ///
     /// Enforces:
     /// - Protected profile active (never allows classical-only fallback).
     /// - Conjunctive Ed25519 + ML-DSA-65 verification against a governed [`TrustRegistry`] credential
     ///   with [`Permission::AuthorizeSession`].
+    /// - Subject, audience (against `node_identity` if configured), and service scope binding.
+    /// - Bounded offline freshness window (`now < offline_freshness_deadline`).
     /// - Strict authorization epoch matching and replay protection.
-    /// - Policy existence and canonical `egress_policy_digest` contextual binding.
+    /// - Structured policy existence and canonical `egress_policy_digest` contextual binding.
     pub fn activate_protected_session(
         &mut self,
         lease: ProtectedSessionLease,
@@ -569,6 +735,12 @@ impl LocalSessionManager {
     ) -> Result<(), &'static str> {
         if self.cache.security_profile != SecurityProfile::ProtectedHybridPq {
             return Err("protected session requires ProtectedHybridPq security profile");
+        }
+
+        if let Some(local_id) = &self.node_identity {
+            if &lease.claims.audience != local_id {
+                return Err("protected lease audience does not match local node identity");
+            }
         }
 
         let policy_digest = {
@@ -580,6 +752,17 @@ impl LocalSessionManager {
 
             if policy.allowed_destinations.is_empty() {
                 return Err("egress policy has no destinations");
+            }
+
+            if !self
+                .cache
+                .structured_policies
+                .contains_key(&lease.claims.egress_policy_id)
+            {
+                let structured = egress_policy_to_structured(policy)?;
+                self.cache
+                    .structured_policies
+                    .insert(policy.id.clone(), structured);
             }
 
             let digest = egress_policy_canonical_digest(policy);
@@ -624,6 +807,11 @@ impl LocalSessionManager {
             ActiveSession {
                 lease: legacy_projection,
                 security_profile: SecurityProfile::ProtectedHybridPq,
+                signer_key_id: Some(lease.signature.signer_key_id.clone()),
+                subject_node_id: Some(lease.claims.subject_node_id.clone()),
+                audience: Some(lease.claims.audience.clone()),
+                service_scope: Some(lease.claims.service_scope.clone()),
+                offline_freshness_deadline: Some(lease.claims.offline_freshness_deadline),
                 authorization_epoch: Some(lease.claims.authorization_epoch),
                 egress_policy_digest: Some(policy_digest),
                 started_at: now,
@@ -644,6 +832,117 @@ impl LocalSessionManager {
         Ok(())
     }
 
+    /// Evaluate and enforce credential revocation, epoch validity, and offline freshness
+    /// on an already-active protected session (closing the Phase 4A same-epoch revocation gap).
+    pub fn check_protected_session_status(
+        &mut self,
+        session_id: &str,
+        now: u64,
+    ) -> Result<RevocationFreshnessStatus, &'static str> {
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err("unknown session");
+        };
+        if session.security_profile != SecurityProfile::ProtectedHybridPq {
+            return Ok(RevocationFreshnessStatus::FreshLocallyVerified);
+        }
+
+        let registry = self
+            .cache
+            .trust_registry
+            .as_ref()
+            .ok_or("missing trust registry in protected mode")?;
+
+        let epoch_ok = session.authorization_epoch == Some(registry.current_epoch());
+        let cred_active = session
+            .signer_key_id
+            .as_deref()
+            .zip(session.authorization_epoch)
+            .is_some_and(|(kid, ep)| registry.is_credential_active_in_epoch(kid, ep));
+
+        if !epoch_ok || !cred_active {
+            self.sessions.remove(session_id);
+            let _ = self.audit_queue.append(
+                "protected_session_revoked",
+                session_id,
+                "credential revoked or epoch advanced",
+                0,
+                now,
+            );
+            return Ok(RevocationFreshnessStatus::LocallyKnownRevoked);
+        }
+
+        if session
+            .offline_freshness_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.sessions.remove(session_id);
+            let _ = self.audit_queue.append(
+                "protected_session_terminated",
+                session_id,
+                "offline freshness window expired (partition fail-closed)",
+                0,
+                now,
+            );
+            return Ok(RevocationFreshnessStatus::OfflineWindowExpiredPartitioned);
+        }
+
+        Ok(RevocationFreshnessStatus::FreshLocallyVerified)
+    }
+
+    /// Immediately revoke an active session by ID.
+    pub fn revoke_session(&mut self, session_id: &str, now: u64) -> bool {
+        if let Some(removed) = self.sessions.remove(session_id) {
+            let _ = self.audit_queue.append(
+                "session_revoked",
+                session_id,
+                "explicitly revoked",
+                removed.bytes_sent,
+                now,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Revoke a credential in [`TrustRegistry`] under governance authorization and immediately
+    /// terminate all active protected sessions issued by that credential (even within the same epoch).
+    pub fn apply_governed_revocation(
+        &mut self,
+        target_key_id: &str,
+        governance_auth: &HybridSignatureBundle,
+        now: u64,
+    ) -> Result<usize, &'static str> {
+        let registry = self
+            .cache
+            .trust_registry
+            .as_mut()
+            .ok_or("missing trust registry in protected mode")?;
+        registry
+            .revoke_credential(target_key_id, governance_auth, now)
+            .map_err(|_| "governed credential revocation failed")?;
+        Ok(self.purge_sessions_for_credential(target_key_id, now))
+    }
+
+    fn purge_sessions_for_credential(&mut self, key_id: &str, now: u64) -> usize {
+        let mut terminated = 0usize;
+        self.sessions.retain(|session_id, session| {
+            let revoke = session.signer_key_id.as_deref() == Some(key_id);
+            if revoke {
+                terminated += 1;
+                let _ = self.audit_queue.append(
+                    "protected_session_revoked",
+                    session_id,
+                    format!("signing credential {key_id} revoked"),
+                    session.bytes_sent,
+                    now,
+                );
+            }
+            !revoke
+        });
+        terminated
+    }
+
     pub fn record_traffic(
         &mut self,
         session_id: &str,
@@ -656,19 +955,17 @@ impl LocalSessionManager {
             return Err("internet egress disabled without upstream");
         }
 
-        let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
-
-        if session.security_profile == SecurityProfile::ProtectedHybridPq {
-            let registry = self
-                .cache
-                .trust_registry
-                .as_ref()
-                .ok_or("missing trust registry in protected mode")?;
-            if session.authorization_epoch != Some(registry.current_epoch()) {
-                self.sessions.remove(session_id);
-                return Err("protected session invalidated by epoch transition");
+        match self.check_protected_session_status(session_id, now)? {
+            RevocationFreshnessStatus::FreshLocallyVerified => {}
+            RevocationFreshnessStatus::LocallyKnownRevoked => {
+                return Err("protected session revoked or invalidated by epoch/credential state");
+            }
+            RevocationFreshnessStatus::OfflineWindowExpiredPartitioned => {
+                return Err("protected session offline freshness window expired (fail closed)");
             }
         }
+
+        let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
 
         if now >= session.lease.claims.expires_at {
             self.sessions.remove(session_id);
@@ -694,7 +991,17 @@ impl LocalSessionManager {
                 return Err("egress policy digest mismatch");
             }
         }
-        if !policy
+
+        if session.security_profile == SecurityProfile::ProtectedHybridPq {
+            let structured = self
+                .cache
+                .structured_policies
+                .get(&session.lease.claims.egress_policy_id)
+                .ok_or("missing structured policy for protected session")?;
+            structured
+                .validate_destination(protocol, destination)
+                .map_err(|_| "destination denied by structured policy")?;
+        } else if !policy
             .allowed_destinations
             .iter()
             .any(|allowed| destination.starts_with(allowed))
@@ -726,19 +1033,17 @@ impl LocalSessionManager {
     }
 
     pub fn heartbeat(&mut self, session_id: &str, now: u64) -> Result<(), &'static str> {
-        let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
-
-        if session.security_profile == SecurityProfile::ProtectedHybridPq {
-            let registry = self
-                .cache
-                .trust_registry
-                .as_ref()
-                .ok_or("missing trust registry in protected mode")?;
-            if session.authorization_epoch != Some(registry.current_epoch()) {
-                self.sessions.remove(session_id);
-                return Err("protected session invalidated by epoch transition");
+        match self.check_protected_session_status(session_id, now)? {
+            RevocationFreshnessStatus::FreshLocallyVerified => {}
+            RevocationFreshnessStatus::LocallyKnownRevoked => {
+                return Err("protected session revoked or invalidated by epoch/credential state");
+            }
+            RevocationFreshnessStatus::OfflineWindowExpiredPartitioned => {
+                return Err("protected session offline freshness window expired (fail closed)");
             }
         }
+
+        let session = self.sessions.get_mut(session_id).ok_or("unknown session")?;
         session.last_heartbeat_at = now;
         let _ = self
             .audit_queue
@@ -857,16 +1162,15 @@ impl LocalSessionManager {
         Ok(applied)
     }
 
-    /// Import governed policies and/or credential updates from a
-    /// [`ProtectedPeerPolicySyncMessage`].
+    /// Import governed policies and/or credential updates atomically from a
+    /// [`ProtectedPeerPolicySyncMessage`] (Phase 4B Gate F5).
     ///
-    /// Enforces strict separation between:
-    /// 1. Peer relay authentication (`msg.peer_signature`, requires `RelayPeerSync` or `DistributePolicy`).
-    /// 2. Policy distribution (`AuthorizedPolicyBundle.admin_signature`, requires independent `DistributePolicy`).
-    /// 3. Trust-root / credential admission (`GovernedCredentialAction.governance_signature`, requires
-    ///    independent `TrustRootAuthority` with `AdmitTrustRoot` / `ReplaceCredential`).
-    ///
-    /// A valid peer signature alone can NEVER introduce new verification keys or unauthorized policies.
+    /// - Validates all peer signatures, credential actions (`Admit`, `Replace`, `Revoke`),
+    ///   policy authorizations, policy version reconciliation, and structured policy parsing
+    ///   against a staged copy of [`TrustRegistry`] and policy maps.
+    /// - If ANY item in the batch fails, zero state changes are committed.
+    /// - Exact duplicate delivery of an already-committed authorized sync is idempotent (`Ok(0)`)
+    ///   without weakening replay protection for modified or cross-epoch payloads.
     pub fn import_protected_peer_sync(
         &mut self,
         msg: &ProtectedPeerPolicySyncMessage,
@@ -884,19 +1188,45 @@ impl LocalSessionManager {
             return Err("peer sync attempted unapproved verification key introduction");
         }
 
-        let registry = self
+        let current_registry = self
             .cache
             .trust_registry
-            .as_mut()
+            .as_ref()
             .ok_or("missing trust registry in protected mode")?;
 
-        if msg.authorization_epoch != registry.current_epoch() {
+        if msg.authorization_epoch != current_registry.current_epoch() {
             return Err("cross-epoch protected peer sync rejected");
         }
 
+        let sync_key = (
+            msg.authorization_epoch,
+            msg.sender_node_id.clone(),
+            msg.content_hash,
+        );
+        if self.cache.applied_sync_digests.contains(&sync_key) {
+            // Idempotent redelivery: verify peer signature statelessly so forged duplicates fail,
+            // then return Ok(0) without mutating state.
+            let peer_payload = msg.canonical_peer_payload();
+            current_registry
+                .verify_authorized_action_stateless(
+                    &msg.peer_signature,
+                    &peer_payload,
+                    Permission::RelayPeerSync,
+                    now,
+                )
+                .map_err(|_| "duplicate peer sync failed stateless authorization")?;
+            return Ok(0);
+        }
+
+        // Stage all state transitions off-line before committing atomically.
+        let mut staged_registry = current_registry.clone();
+        let mut staged_policies = self.cache.egress_policies.clone();
+        let mut staged_structured = self.cache.structured_policies.clone();
+        let mut revoked_or_replaced_keys: Vec<String> = Vec::new();
+
         // 1. Authenticate the relaying peer using conjunctive Ed25519 + ML-DSA-65.
         let peer_payload = msg.canonical_peer_payload();
-        registry
+        staged_registry
             .verify_authorized_action(
                 &msg.peer_signature,
                 &peer_payload,
@@ -905,15 +1235,14 @@ impl LocalSessionManager {
             )
             .map_err(|_| "protected peer sync failed peer hybrid PQ authorization")?;
 
-        // 2. Apply any governed credential admissions / replacements ONLY if
-        //    independently authorized by a registered TrustRootAuthority.
+        // 2. Stage all governed credential admissions / replacements / revocations.
         for action in &msg.credential_actions {
             match action {
                 GovernedCredentialAction::Admit {
                     enrollment,
                     governance_signature,
                 } => {
-                    registry
+                    staged_registry
                         .admit_credential(enrollment.clone(), governance_signature, now)
                         .map_err(|_| "unauthorized credential enrollment in peer sync")?;
                 }
@@ -922,7 +1251,7 @@ impl LocalSessionManager {
                     new_enrollment,
                     governance_signature,
                 } => {
-                    registry
+                    staged_registry
                         .replace_credential(
                             old_key_id,
                             new_enrollment.clone(),
@@ -930,16 +1259,28 @@ impl LocalSessionManager {
                             now,
                         )
                         .map_err(|_| "unauthorized credential replacement in peer sync")?;
+                    revoked_or_replaced_keys.push(old_key_id.clone());
+                }
+                GovernedCredentialAction::Revoke {
+                    target_key_id,
+                    governance_signature,
+                } => {
+                    staged_registry
+                        .revoke_credential(target_key_id, governance_signature, now)
+                        .map_err(|_| "unauthorized credential revocation in peer sync")?;
+                    revoked_or_replaced_keys.push(target_key_id.clone());
                 }
             }
         }
 
-        // 3. Validate and reconcile each policy under independent PolicyAdministrator
-        //    (or TrustRootAuthority) authorization, rejecting stale or conflicting syncs.
+        // 3. Stage all policy authorizations, version reconciliations, and structured rules.
         let mut applied = 0usize;
         for bundle in &msg.policies {
+            if bundle.authorization_epoch != staged_registry.current_epoch() {
+                return Err("policy bundle epoch mismatch inside peer sync batch");
+            }
             let admin_payload = bundle.canonical_payload();
-            registry
+            staged_registry
                 .verify_authorized_action(
                     &bundle.admin_signature,
                     &admin_payload,
@@ -948,8 +1289,9 @@ impl LocalSessionManager {
                 )
                 .map_err(|_| "policy bundle lacks independent administrative authorization")?;
 
+            let structured = egress_policy_to_structured(&bundle.policy)?;
             let digest_hex = egress_policy_canonical_digest_hex(&bundle.policy);
-            let updated = registry
+            let updated = staged_registry
                 .reconcile_policy_version(
                     &bundle.policy.id,
                     bundle.version,
@@ -959,18 +1301,27 @@ impl LocalSessionManager {
                 .map_err(|_| "stale or conflicting policy version rejected")?;
 
             if updated {
-                self.cache
-                    .egress_policies
-                    .insert(bundle.policy.id.clone(), bundle.policy.clone());
+                staged_policies.insert(bundle.policy.id.clone(), bundle.policy.clone());
+                staged_structured.insert(bundle.policy.id.clone(), structured);
                 applied += 1;
             }
+        }
+
+        // Atomic commit: all validations passed.
+        self.cache.trust_registry = Some(staged_registry);
+        self.cache.egress_policies = staged_policies;
+        self.cache.structured_policies = staged_structured;
+        self.cache.applied_sync_digests.insert(sync_key);
+
+        for revoked_kid in revoked_or_replaced_keys {
+            self.purge_sessions_for_credential(&revoked_kid, now);
         }
 
         let _ = self.audit_queue.append(
             "protected_peer_sync_applied",
             &msg.sender_node_id,
             format!(
-                "{} policy updates applied at epoch {}",
+                "{} policy updates applied atomically at epoch {}",
                 applied, msg.authorization_epoch
             ),
             0,
@@ -1182,6 +1533,151 @@ pub enum GovernedCredentialAction {
         new_enrollment: CredentialEnrollment,
         governance_signature: HybridSignatureBundle,
     },
+    Revoke {
+        target_key_id: String,
+        governance_signature: HybridSignatureBundle,
+    },
+}
+
+/// Authenticated durable local governance persistence store (Phase 4B Gate F7).
+///
+/// Persists signed [`AuthenticatedGovernanceSnapshot`]s and structured policies to disk
+/// using atomic write-and-rename and tracks a monotonic `(epoch, checkpoint_seq)` high-water
+/// mark file so restarts or stale snapshots cannot silently reset epochs, revocations, or
+/// replay-protection entries. Private signing keys are never persisted.
+#[derive(Debug, Clone)]
+pub struct PersistentOfflineGovernanceStore {
+    snapshot_path: PathBuf,
+    hwm_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedOfflineBundle {
+    authenticated_snapshot: AuthenticatedGovernanceSnapshot,
+    egress_policies: Vec<EgressPolicy>,
+    structured_policies: Vec<StructuredEgressPolicy>,
+    applied_sync_digests: Vec<(u64, String, [u8; 32])>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+struct GovernanceHighWaterMark {
+    min_epoch: u64,
+    min_checkpoint_seq: u64,
+}
+
+impl PersistentOfflineGovernanceStore {
+    pub fn new(base_dir: impl AsRef<Path>) -> Self {
+        let dir = base_dir.as_ref();
+        Self {
+            snapshot_path: dir.join("governance_snapshot.json"),
+            hwm_path: dir.join("governance_hwm.json"),
+        }
+    }
+
+    pub fn save_cache(
+        &self,
+        cache: &LocalPolicyCache,
+        authority_key_id: &str,
+        nonce: &str,
+        expires_at: u64,
+        authority_kp: &HybridKeyPair,
+    ) -> Result<(), GovernanceError> {
+        let registry = cache
+            .trust_registry
+            .as_ref()
+            .ok_or_else(|| GovernanceError::UnknownCredential("missing trust_registry".into()))?;
+        let authenticated_snapshot = AuthenticatedGovernanceSnapshot::seal(
+            registry,
+            authority_key_id,
+            nonce,
+            expires_at,
+            authority_kp,
+        )?;
+        let mut egress_policies: Vec<_> = cache.egress_policies.values().cloned().collect();
+        egress_policies.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut structured_policies: Vec<_> = cache.structured_policies.values().cloned().collect();
+        structured_policies.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut applied_sync_digests: Vec<_> = cache.applied_sync_digests.iter().cloned().collect();
+        applied_sync_digests.sort();
+
+        let bundle = PersistedOfflineBundle {
+            authenticated_snapshot: authenticated_snapshot.clone(),
+            egress_policies,
+            structured_policies,
+            applied_sync_digests,
+        };
+
+        if let Some(parent) = self.snapshot_path.parent() {
+            fs::create_dir_all(parent).map_err(|_| {
+                GovernanceError::UnknownCredential("failed to create snapshot dir".into())
+            })?;
+        }
+
+        let tmp_snapshot = self.snapshot_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(&bundle).expect("bundle serialization must succeed");
+        fs::write(&tmp_snapshot, bytes).map_err(|_| {
+            GovernanceError::UnknownCredential("failed to write snapshot temp file".into())
+        })?;
+        fs::rename(&tmp_snapshot, &self.snapshot_path).map_err(|_| {
+            GovernanceError::UnknownCredential("failed to commit snapshot file".into())
+        })?;
+
+        let hwm = GovernanceHighWaterMark {
+            min_epoch: authenticated_snapshot.snapshot.current_epoch,
+            min_checkpoint_seq: authenticated_snapshot.snapshot.checkpoint_seq,
+        };
+        let tmp_hwm = self.hwm_path.with_extension("json.tmp");
+        fs::write(
+            &tmp_hwm,
+            serde_json::to_vec(&hwm).expect("hwm serialization must succeed"),
+        )
+        .map_err(|_| GovernanceError::UnknownCredential("failed to write HWM file".into()))?;
+        fs::rename(&tmp_hwm, &self.hwm_path)
+            .map_err(|_| GovernanceError::UnknownCredential("failed to commit HWM file".into()))?;
+
+        Ok(())
+    }
+
+    pub fn load_protected_cache(
+        &self,
+        now_epoch_secs: u64,
+    ) -> Result<LocalPolicyCache, GovernanceError> {
+        let hwm: GovernanceHighWaterMark = if self.hwm_path.exists() {
+            let raw = fs::read(&self.hwm_path).map_err(|_| {
+                GovernanceError::UnknownCredential("failed to read governance HWM".into())
+            })?;
+            serde_json::from_slice(&raw)
+                .map_err(|_| GovernanceError::UnknownCredential("corrupt governance HWM".into()))?
+        } else {
+            GovernanceHighWaterMark {
+                min_epoch: 0,
+                min_checkpoint_seq: 0,
+            }
+        };
+
+        let raw_bundle = fs::read(&self.snapshot_path).map_err(|_| {
+            GovernanceError::UnknownCredential("missing governance snapshot".into())
+        })?;
+        let bundle: PersistedOfflineBundle = serde_json::from_slice(&raw_bundle).map_err(|_| {
+            GovernanceError::UnknownCredential("corrupt governance snapshot".into())
+        })?;
+
+        let registry = bundle.authenticated_snapshot.verify_and_restore(
+            hwm.min_epoch,
+            hwm.min_checkpoint_seq,
+            now_epoch_secs,
+        )?;
+
+        let mut cache = LocalPolicyCache::new_protected(registry);
+        for p in bundle.egress_policies {
+            cache.egress_policies.insert(p.id.clone(), p);
+        }
+        for sp in bundle.structured_policies {
+            cache.structured_policies.insert(sp.id.clone(), sp);
+        }
+        cache.applied_sync_digests = bundle.applied_sync_digests.into_iter().collect();
+        Ok(cache)
+    }
 }
 
 /// Phase 4A protected peer policy synchronization message.

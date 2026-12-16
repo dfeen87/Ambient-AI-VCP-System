@@ -3,7 +3,7 @@
 [![CI](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/workflows/ci.yml/badge.svg)](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust)](Cargo.toml)
-[![Version](https://img.shields.io/badge/version-3.2.0-6f42c1.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-4.0.0-6f42c1.svg)](Cargo.toml)
 [![Public Demo](https://img.shields.io/badge/demo-live-2ea44f.svg)](https://ambient-ai-vcp-system.onrender.com)
 
 An open-source implementation of a **Verifiable Computation Protocol (VCP)** for orchestrating and validating distributed workloads across heterogeneous machines.
@@ -536,7 +536,7 @@ println!("∆v = {}", node.delta_v());
 ✅ **Memory Safety**: Zero-cost abstractions with compile-time guarantees  
 ✅ **WASM Support**: First-class support via WasmEdge  
 ✅ **Concurrency**: Tokio async runtime for high-throughput systems  
-✅ **Production-Ready**: Strong type system prevents bugs  
+✅ **Type-Strong Research Baseline**: Engineering-qualified platform with explicit trust boundaries (see [Final Qualification Report](docs/qualification/phase4b/FINAL_QUALIFICATION_REPORT.md))
 
 ### Dependencies
 
@@ -552,7 +552,10 @@ println!("∆v = {}", node.delta_v());
 
 ## 🎁 Why Clone This Repository?
 
-**Get a production-ready distributed AI platform in 5 minutes!**
+**Explore an engineering-qualified resilient distributed intelligence & VCP research platform in 5 minutes!**
+
+> [!NOTE]
+> **v4.0.0 Qualification Scope:** v4.0.0 is an engineering-qualified research platform rather than an unconditional production-security release. Hybrid Ed25519 + ML-DSA-65 authorization does not guarantee independent trust-root resilience without deployment separation; quorum arithmetic (`3c + 2f < n`) is not a full Byzantine consensus protocol; Groth16/BN254 commitment-consistency proofs and authenticated worker execution receipts do not independently establish correct WASM execution or post-quantum proof soundness; offline continuity uses bounded freshness windows and cannot guarantee instantaneous awareness of remote revocations; and synthetic simulations do not constitute empirical carrier-network reliability measurements.
 
 When you clone this repo, you immediately get:
 - ✅ **REST API Server** with OpenAPI/Swagger docs
@@ -1387,6 +1390,6 @@ This architecture is fully open-source under the MIT License. If your organizati
 [![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![WebAssembly](https://img.shields.io/badge/WebAssembly-654FF0?style=for-the-badge&logo=WebAssembly&logoColor=white)](https://webassembly.org/)
 
-**Status**: Production-Ready | **Version**: 3.2.0 | **Tests**: 274 Passing ✅
+**Status**: Engineering-Qualified Research Platform | **Version**: 4.0.0 | **Qualification**: See [Phase 4B Report](docs/qualification/phase4b/FINAL_QUALIFICATION_REPORT.md)
 
 </div>
