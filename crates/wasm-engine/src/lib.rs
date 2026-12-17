@@ -322,6 +322,17 @@ impl WasmEngine {
             let module = Module::from_bytes(Some(&config), &module_bytes)
                 .map_err(|e| anyhow::anyhow!("WASM module load/validation failed: {e}"))?;
 
+            if let Some(initial_pages) = max_declared_initial_memory_pages(&module_bytes) {
+                if initial_pages > max_pages {
+                    return Ok((
+                        Err(anyhow::anyhow!(
+                            "WASM module initial memory ({initial_pages} pages) exceeds sandbox limit ({max_pages} pages)"
+                        )),
+                        0u64,
+                    ));
+                }
+            }
+
             // Classify and authorize every single import independently prior to instantiation.
             let mut needs_wasi_import_module = false;
             for imp in module.imports() {
@@ -641,6 +652,59 @@ fn read_bounded_module_bytes(
     Ok(buf)
 }
 
+/// Inspect the WebAssembly Memory Section (section id `5`) to return the maximum declared
+/// initial linear-memory size (in 64 KiB pages) before module instantiation.
+#[cfg(any(feature = "wasm-runtime", test))]
+fn max_declared_initial_memory_pages(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 8 || &bytes[0..8] != b"\0asm\x01\0\0\0" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let read_uleb32 = |data: &[u8], idx: &mut usize| -> Option<u32> {
+        let mut res = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = *data.get(*idx)?;
+            *idx += 1;
+            res |= ((b & 0x7f) as u32).checked_shl(shift)?;
+            if (b & 0x80) == 0 {
+                return Some(res);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return None;
+            }
+        }
+    };
+
+    while pos < bytes.len() {
+        let sec_id = *bytes.get(pos)?;
+        pos += 1;
+        let sec_len = read_uleb32(bytes, &mut pos)? as usize;
+        let sec_end = pos.checked_add(sec_len)?;
+        if sec_end > bytes.len() {
+            return None;
+        }
+        if sec_id == 5 {
+            let mut mpos = pos;
+            let count = read_uleb32(bytes, &mut mpos)?;
+            let mut max_init = 0u32;
+            for _ in 0..count {
+                let flags = *bytes.get(mpos)?;
+                mpos += 1;
+                let init = read_uleb32(bytes, &mut mpos)?;
+                max_init = max_init.max(init);
+                if (flags & 0x01) != 0 {
+                    let _ = read_uleb32(bytes, &mut mpos)?;
+                }
+            }
+            return Some(max_init);
+        }
+        pos = sec_end;
+    }
+    None
+}
+
 fn canonicalize_module_path(path: &str) -> Result<std::path::PathBuf> {
     let canonical = std::fs::canonicalize(path)?;
     let roots =
@@ -685,6 +749,12 @@ mod tests {
         let limits = SandboxLimits::default();
         let engine = WasmEngine::new(WasmRuntime::WasmEdge, limits);
         assert_eq!(engine.limits().memory_mb, 512);
+        // Verify memory section pre-check parses `(memory 32)` -> Some(32)
+        const MEM32: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x05, 0x03, 0x01, 0x00, 0x20, // memory section: 1 memory, min=32
+        ];
+        assert_eq!(max_declared_initial_memory_pages(MEM32), Some(32));
     }
 
     #[test]

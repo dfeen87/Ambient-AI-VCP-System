@@ -18,12 +18,20 @@ FIXTURE_ENV=(
 )
 
 if [ -n "${DOCKER_IMAGE:-}" ] && [ "${RUNNER_MODE}" = "docker" ]; then
+  docker_env_args() {
+    DOCKER_ARGS=()
+    for kv in "$@"; do
+      DOCKER_ARGS+=("-e" "${kv}")
+    done
+  }
   start_api_oneshot() {
-    docker run --rm --network host "$@" "${DOCKER_IMAGE}"
+    docker_env_args "$@"
+    docker run --rm --network host "${DOCKER_ARGS[@]}" "${DOCKER_IMAGE}"
   }
   start_api_bg() {
     docker rm -f ambient-vcp-smoke >/dev/null 2>&1 || true
-    docker run -d --name ambient-vcp-smoke --network host "$@" "${DOCKER_IMAGE}" >/dev/null
+    docker_env_args "$@"
+    docker run -d --name ambient-vcp-smoke --network host "${DOCKER_ARGS[@]}" "${DOCKER_IMAGE}" >/dev/null
   }
   stop_api_bg() {
     docker rm -f ambient-vcp-smoke >/dev/null 2>&1 || true
