@@ -78,7 +78,9 @@ cleanup() {
     wait "${CLI_PID}" >/dev/null 2>&1 || true
   fi
   rm -rf /tmp/cli_qual_gov /tmp/cli_qual_corrupt
-  [ -n "${API_PID_FILE:-}" ] && rm -f "${API_PID_FILE}" "${API_LOG_FILE:-}"
+  if [ -n "${API_PID_FILE:-}" ]; then
+    rm -f "${API_PID_FILE}" "${API_LOG_FILE:-}"
+  fi
 }
 trap cleanup EXIT
 

@@ -288,8 +288,8 @@ impl WasmEngine {
         active_counter.fetch_add(1, Ordering::SeqCst);
 
         // Execute the ENTIRE WasmEdge lifecycle (parse, validate, import classify, host-import
-        // binding, module instantiation INCLUDING WebAssembly `(start)` function, and exported
-        // call) inside the bounded task holding `permit` and `ActiveWorkerGuard`.
+        // binding, module instantiation (start sections are rejected), and exported
+        // call) inside the task holding `permit` and `ActiveWorkerGuard`.
         let exec_future = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _guard = ActiveWorkerGuard {
@@ -318,6 +318,18 @@ impl WasmEngine {
                 .with_statistics_config(stat_options)
                 .build()
                 .map_err(|e| anyhow::anyhow!("Failed to build WasmEdge config: {e}"))?;
+
+            // WasmEdge 0.13.5 can hang while instantiating a guest start function.
+            // Its exported-function timeout does not cover registration. Reject all
+            // start sections before any native module loading or instantiation.
+            if module_has_start_section(&module_bytes)? {
+                return Ok((
+                    Err(anyhow::anyhow!(
+                        "WASM start sections are unsupported: automatic initialization cannot be safely bounded"
+                    )),
+                    0u64,
+                ));
+            }
 
             let module = Module::from_bytes(Some(&config), &module_bytes)
                 .map_err(|e| anyhow::anyhow!("WASM module load/validation failed: {e}"))?;
@@ -434,7 +446,8 @@ impl WasmEngine {
                 None
             };
 
-            // Instantiation executes any WebAssembly `(start)` function under `Statistics` cost limits!
+            // Start sections have been rejected before native loading. Do not rely on
+            // exported-function timeout or instruction metering to interrupt registration.
             let vm = match vm.register_module(Some("module"), module) {
                 Ok(registered) => registered,
                 Err(e) => {
@@ -652,6 +665,48 @@ fn read_bounded_module_bytes(
     Ok(buf)
 }
 
+/// Check the raw core-WASM section envelope before native loading. A start section
+/// is forbidden regardless of its body, since registration has no qualified interrupt.
+/// Reject invalid headers, overflowing section lengths and truncated sections rather
+/// than treating a parse error as evidence that no start function is present.
+#[cfg(any(feature = "wasm-runtime", test))]
+fn module_has_start_section(bytes: &[u8]) -> Result<bool> {
+    anyhow::ensure!(
+        bytes.starts_with(b"\0asm\x01\0\0\0"),
+        "Invalid core WASM header"
+    );
+    let mut pos = 8usize;
+    let mut has_start = false;
+    while pos < bytes.len() {
+        let id = bytes[pos];
+        pos += 1;
+        let mut len = 0u32;
+        let mut terminated = false;
+        for shift in (0..35).step_by(7) {
+            let byte = *bytes
+                .get(pos)
+                .ok_or_else(|| anyhow::anyhow!("Truncated WASM section length"))?;
+            pos += 1;
+            anyhow::ensure!(
+                shift != 28 || byte & 0xf0 == 0,
+                "Overflowing WASM section length"
+            );
+            len |= u32::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                terminated = true;
+                break;
+            }
+        }
+        anyhow::ensure!(terminated, "Invalid WASM section length");
+        pos = pos
+            .checked_add(len as usize)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated WASM section payload"))?;
+        has_start |= id == 8;
+    }
+    Ok(has_start)
+}
+
 /// Inspect the WebAssembly Memory Section (section id `5`) to return the maximum declared
 /// initial linear-memory size (in 64 KiB pages) before module instantiation.
 #[cfg(any(feature = "wasm-runtime", test))]
@@ -755,6 +810,21 @@ mod tests {
             0x05, 0x03, 0x01, 0x00, 0x20, // memory section: 1 memory, min=32
         ];
         assert_eq!(max_declared_initial_memory_pages(MEM32), Some(32));
+    }
+
+    #[test]
+    fn test_start_section_envelope_fail_closed() {
+        const HEADER: &[u8] = b"\0asm\x01\0\0\0";
+        let module = |suffix: &[u8]| [HEADER, suffix].concat();
+        assert!(!module_has_start_section(HEADER).unwrap());
+        // A section ID byte in a custom-section payload is not a start section.
+        assert!(!module_has_start_section(&module(&[0, 2, 0, 8])).unwrap());
+        assert!(module_has_start_section(&module(&[8, 1, 0])).unwrap());
+        assert!(module_has_start_section(&module(&[0, 2, 0, 8, 8, 1, 0])).unwrap());
+        assert!(module_has_start_section(b"not wasm").is_err());
+        assert!(module_has_start_section(&module(&[0, 0x80])).is_err());
+        assert!(module_has_start_section(&module(&[0, 0xff, 0xff, 0xff, 0xff, 0x10])).is_err());
+        assert!(module_has_start_section(&module(&[0, 4, 0, 8])).is_err());
     }
 
     #[test]
@@ -1135,7 +1205,9 @@ mod tests {
             );
             let _ = std::fs::remove_file(&init_mem_path);
 
-            // 9. Negative: infinite loop in exported function & infinite loop in `(start)` function BOTH halt via cost limit and clean up
+            // 9. Negative: exported infinite loop must terminate; automatic start functions
+            // must be rejected before instantiation, since native start interruption is unqualified.
+            eprintln!("WASM qualification: exported infinite loop and recovery");
             let loop_wasm = wasmedge_sdk::wat2wasm(
                 br#"(module (func (export "spin") (result i32) (loop $l br $l) i32.const 0))"#,
             )
@@ -1143,7 +1215,8 @@ mod tests {
             let loop_path = tmp_dir.join(format!("spin_{}.wasm", std::process::id()));
             std::fs::write(&loop_path, &loop_wasm).unwrap();
             let gas_engine = WasmEngine::new(WasmRuntime::WasmEdge, SandboxLimits::new(16, 2, 500));
-            for _ in 0..3 {
+            for attempt in 0..3 {
+                eprintln!("WASM qualification: exported infinite loop attempt {attempt}");
                 let loop_res = rt
                     .block_on(gas_engine.execute(WasmCall {
                         module_path: loop_path.to_string_lossy().to_string(),
@@ -1153,7 +1226,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     !loop_res.success,
-                    "infinite loop must terminate via cost bound"
+                    "infinite loop must be rejected by the execution budget"
                 );
                 assert_eq!(gas_engine.active_native_executions(), 0);
             }
@@ -1169,6 +1242,7 @@ mod tests {
             assert_eq!(gas_engine.active_native_executions(), 0);
             let _ = std::fs::remove_file(&loop_path);
 
+            eprintln!("WASM qualification: start section rejection");
             let start_loop_wasm = wasmedge_sdk::wat2wasm(
                 br#"(module (func $start_spin (loop $l br $l)) (start $start_spin) (func (export "compute") (result i32) i32.const 42))"#,
             )
@@ -1184,10 +1258,40 @@ mod tests {
                 .unwrap();
             assert!(
                 !start_res.success,
-                "infinite (start) function must be interrupted"
+                "infinite (start) function must be rejected before instantiation"
             );
+            assert!(start_res
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("WASM start sections are unsupported"));
             assert_eq!(gas_engine.active_native_executions(), 0);
             let _ = std::fs::remove_file(&start_loop_path);
+
+            // A benign start function is equally unsupported: no selective execution
+            // of automatic initialization until native cancellation is qualified.
+            let benign_start = wasmedge_sdk::wat2wasm(
+                br#"(module (func $init nop) (start $init) (func (export "compute") (result i32) i32.const 42))"#,
+            )
+            .unwrap();
+            let benign_path = tmp_dir.join(format!("start_benign_{}.wasm", std::process::id()));
+            std::fs::write(&benign_path, &benign_start).unwrap();
+            let benign_res = rt
+                .block_on(gas_engine.execute(WasmCall {
+                    module_path: benign_path.to_string_lossy().to_string(),
+                    function_name: "compute".to_string(),
+                    inputs: vec![],
+                }))
+                .unwrap();
+            assert!(!benign_res.success);
+            assert!(benign_res
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("WASM start sections are unsupported"));
+            assert_eq!(gas_engine.active_native_executions(), 0);
+            let _ = std::fs::remove_file(&benign_path);
+            eprintln!("WASM qualification: resource and concurrency bounds");
 
             // 10. Negative: oversized module, disabled instruction metering, concurrency saturation & residual background containment
             let tiny_size_engine = WasmEngine::new(
