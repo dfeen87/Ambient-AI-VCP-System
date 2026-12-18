@@ -19,7 +19,7 @@ sha3.workspace = true
 ring.workspace = true
 
 # WASM runtime (optional)
-wasmedge-sdk = { version = "0.13", optional = true }
+wasmedge-sdk = { version = "0.17", optional = true }
 
 # For limits and execution
 bytes = "1.5"
