@@ -5,114 +5,119 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test
+  core-verification:
+    name: Core Format, Clippy, Unit Tests & Binary Build
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install WasmEdge
-        run: |
-          curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.13.4
-          echo "$HOME/.wasmedge/bin" >> $GITHUB_PATH
-          echo "WASMEDGE_DIR=$HOME/.wasmedge" >> $GITHUB_ENV
-          echo "WASMEDGE_INCLUDE_DIR=$HOME/.wasmedge/include" >> $GITHUB_ENV
-          echo "WASMEDGE_LIB_DIR=$HOME/.wasmedge/lib" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=$HOME/.wasmedge/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
-      
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: rustfmt, clippy
-      
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Run tests
-        run: cargo test --verbose --all
-      
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-      
+          install_wasmedge: "true"
+          cache_prefix: "core-ci"
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install WasmEdge
+      - name: Run workspace clippy (warnings denied)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run non-DB workspace tests (locked)
         run: |
-          curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.13.4
-          echo "$HOME/.wasmedge/bin" >> $GITHUB_PATH
-          echo "WASMEDGE_DIR=$HOME/.wasmedge" >> $GITHUB_ENV
-          echo "WASMEDGE_INCLUDE_DIR=$HOME/.wasmedge/include" >> $GITHUB_ENV
-          echo "WASMEDGE_LIB_DIR=$HOME/.wasmedge/lib" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=$HOME/.wasmedge/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
-      
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-      
-      - name: Cache cargo build
-        uses: actions/cache@v4
+          set -euo pipefail
+          cargo test --locked --workspace --exclude api-server --verbose
+          cargo test --locked -p api-server --lib --test phase4a_proof_context_test --verbose
+
+      - name: Build release binary (locked)
+        run: cargo build --release --locked --bin ambient-vcp
+
+      - name: Upload release binary artifact and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Build
-        run: cargo build --release --verbose
-      
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: ambient-vcp
+          name: ambient-vcp-linux-x86_64
           path: target/release/ambient-vcp
+          if-no-files-found: error
 
-
-  migrations:
-    name: Migrations
+  rust-beta-compat:
+    name: Rust Beta Advisory Compatibility Check
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_DB: ambient_vcp_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    timeout-minutes: 20
+    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Verify migrations apply
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/ambient_vcp_ci
-        run: cargo test -p api-server --test migration_sql_smoke -- --nocapture
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-wasmedge
+        with:
+          install_wasmedge: "false"
+          toolchain: "beta"
+          cache_prefix: "rust-beta"
+
+      - name: Check workspace against Rust beta
+        run: cargo check --locked --workspace --all-targets
+
+  database-integration:
+    uses: ./.github/workflows/database-integration.yml
+
+  runtime-qualification:
+    uses: ./.github/workflows/runtime-qualification.yml
+
+  security-assurance:
+    uses: ./.github/workflows/security-assurance.yml
+
+  resilience-simulation:
+    uses: ./.github/workflows/resilience-simulation.yml
+
+  supply-chain:
+    uses: ./.github/workflows/supply-chain.yml
+
+  qualification-gate:
+    name: Qualification Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - core-verification
+      - database-integration
+      - runtime-qualification
+      - security-assurance
+      - resilience-simulation
+      - supply-chain
+    if: always()
+    steps:
+      - name: Enforce mandatory qualification gate results (no fail, cancel, or skip)
+        run: |
+          set -euo pipefail
+          for check in \
+            "core-verification:${{ needs.core-verification.result }}" \
+            "database-integration:${{ needs.database-integration.result }}" \
+            "runtime-qualification:${{ needs.runtime-qualification.result }}" \
+            "security-assurance:${{ needs.security-assurance.result }}" \
+            "resilience-simulation:${{ needs.resilience-simulation.result }}" \
+            "supply-chain:${{ needs.supply-chain.result }}"
+          do
+            name="${check%%:*}"
+            status="${check##*:}"
+            echo "Mandatory gate ${name}: ${status}"
+            if [ "${status}" != "success" ]; then
+              echo "Release eligibility blocked: mandatory gate '${name}' had status '${status}'" >&2
+              exit 1
+            fi
+          done
+          echo "All mandatory qualification gates succeeded."

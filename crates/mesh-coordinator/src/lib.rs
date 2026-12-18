@@ -4,9 +4,17 @@
 use ambient_node::AmbientNode;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use trust_governance::{
+    sha3_256_bytes, CanonicalEncoder, CanonicalTaskCommitment, CanonicalTaskContext,
+    ExecutionIntegrityClaim, HybridSignatureBundle, Permission, SecurityProfile, TrustRegistry,
+    WorkerExecutionReceipt, DOMAIN_TASK_AUTHORIZATION_V1,
+};
 use wasm_engine::WasmCall;
-use zk_prover::{ZKProof, ZKVerifier};
+use zk_prover::{
+    TrustedVerificationKeyStore, VerificationKey, ZKProof, ZKVerifier,
+    EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, GROTH16_BN254_PROOF_SYSTEM,
+};
 
 pub mod assignment;
 pub mod peer_routing;
@@ -72,18 +80,244 @@ pub struct MeshCoordinator {
     nodes: HashMap<String, AmbientNode>,
     strategy: TaskAssignmentStrategy,
     verifier: ZKVerifier,
+    trusted_vk_store: TrustedVerificationKeyStore,
+    authorized_tasks: HashMap<String, CanonicalTaskContext>,
     peer_router: PeerRouter,
 }
 
 impl MeshCoordinator {
+    /// Construct a coordinator with an empty [`TrustedVerificationKeyStore`] (fails closed for
+    /// protected verification until an explicit trusted verification key is registered).
     pub fn new(cluster_id: String, strategy: TaskAssignmentStrategy) -> Self {
         Self {
             cluster_id,
             nodes: HashMap::new(),
             strategy,
             verifier: ZKVerifier::default(),
+            trusted_vk_store: TrustedVerificationKeyStore::new(),
+            authorized_tasks: HashMap::new(),
             peer_router: PeerRouter::new(),
         }
+    }
+
+    /// Register a trusted circuit verification key on this coordinator (fail-closed production path).
+    pub fn with_trusted_vk(
+        mut self,
+        circuit_id: impl Into<String>,
+        verification_key: &VerificationKey,
+    ) -> Result<Self> {
+        self.trusted_vk_store
+            .register_trusted_vk(circuit_id, verification_key)?;
+        Ok(self)
+    }
+
+    /// Register a trusted circuit verification key and return its canonical SHA3-256 fingerprint.
+    pub fn register_trusted_vk(
+        &mut self,
+        circuit_id: impl Into<String>,
+        verification_key: &VerificationKey,
+    ) -> Result<String> {
+        self.trusted_vk_store
+            .register_trusted_vk(circuit_id, verification_key)
+    }
+
+    /// Compute the canonical authorization payload signed by a [`trust_governance::AuthorityRole::TaskCoordinator`]
+    /// to authorize a protected task in a given epoch under an explicit trusted verification key fingerprint.
+    pub fn canonical_task_authorization_payload(
+        task: &Task,
+        execution_policy: &str,
+        authorization_epoch: u64,
+        vk_fingerprint: &str,
+    ) -> Vec<u8> {
+        let workload_digest = sha3_256_bytes(task.wasm_call.module_path.as_bytes());
+        let input_digest = sha3_256_bytes(&task.wasm_call.inputs);
+        let mut enc = CanonicalEncoder::new(DOMAIN_TASK_AUTHORIZATION_V1);
+        enc.push_str(&task.id);
+        enc.push_str("protected_hybrid_pq");
+        enc.push_bytes(&workload_digest);
+        enc.push_bytes(&input_digest);
+        enc.push_str(&task.wasm_call.function_name);
+        enc.push_str(execution_policy);
+        enc.push_u64(authorization_epoch);
+        enc.push_str(GROTH16_BN254_PROOF_SYSTEM);
+        enc.push_str(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID);
+        enc.push_str(vk_fingerprint);
+        enc.finish()
+    }
+
+    /// Authorize and register a protected task's canonical context after verifying:
+    /// - An explicitly trusted verification key is configured for `vk_fingerprint` (fails closed).
+    /// - Hybrid Ed25519 + ML-DSA-65 coordinator authorization against [`TrustRegistry`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_protected_task(
+        &mut self,
+        task: &Task,
+        execution_policy: impl Into<String>,
+        authorization_epoch: u64,
+        trusted_vk_fingerprint: impl Into<String>,
+        auth: &HybridSignatureBundle,
+        registry: &mut TrustRegistry,
+        now_epoch_secs: u64,
+    ) -> Result<CanonicalTaskContext> {
+        let execution_policy = execution_policy.into();
+        let trusted_vk_fingerprint = trusted_vk_fingerprint.into();
+        if authorization_epoch != registry.current_epoch() {
+            return Err(anyhow!(
+                "task authorization epoch {} does not match registry epoch {}",
+                authorization_epoch,
+                registry.current_epoch()
+            ));
+        }
+        if self.authorized_tasks.contains_key(&task.id) {
+            return Err(anyhow!(
+                "task '{}' is already authorized; refusing to overwrite context",
+                task.id
+            ));
+        }
+
+        // Fail closed unless this coordinator explicitly trusts the referenced circuit VK.
+        self.trusted_vk_store
+            .get(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, &trusted_vk_fingerprint)?;
+
+        let payload = Self::canonical_task_authorization_payload(
+            task,
+            &execution_policy,
+            authorization_epoch,
+            &trusted_vk_fingerprint,
+        );
+        registry.verify_authorized_action(
+            auth,
+            &payload,
+            Permission::AuthorizeTask,
+            now_epoch_secs,
+        )?;
+
+        let context = CanonicalTaskContext {
+            task_id: task.id.clone(),
+            security_profile: SecurityProfile::ProtectedHybridPq,
+            workload_digest: sha3_256_bytes(task.wasm_call.module_path.as_bytes()),
+            input_digest: sha3_256_bytes(&task.wasm_call.inputs),
+            execution_policy,
+            authorization_epoch,
+            proof_system: GROTH16_BN254_PROOF_SYSTEM.to_string(),
+            circuit_id: EXPERIMENTAL_COMMITMENT_CIRCUIT_ID.to_string(),
+            verification_key_fingerprint: trusted_vk_fingerprint,
+        };
+        self.authorized_tasks
+            .insert(task.id.clone(), context.clone());
+        Ok(context)
+    }
+
+    /// Retrieve an already-authorized task context by task ID.
+    pub fn authorized_task_context(&self, task_id: &str) -> Option<&CanonicalTaskContext> {
+        self.authorized_tasks.get(task_id)
+    }
+
+    /// Verify a protected task execution result against the independently established
+    /// [`CanonicalTaskContext`] stored on the coordinator (NEVER trusting submitter-supplied
+    /// public inputs or unpinned verification keys).
+    pub fn verify_protected_result(
+        &self,
+        result: &TaskResult,
+        proof: Option<&ZKProof>,
+        expected_epoch: u64,
+        claim: ExecutionIntegrityClaim,
+    ) -> Result<CanonicalTaskCommitment> {
+        let proof = proof.ok_or_else(|| anyhow!("missing required ZK proof"))?;
+        if result.node_id.is_empty() {
+            return Err(anyhow!("task result missing worker node_id"));
+        }
+
+        if let Some(raw_proof) = &result.proof {
+            if raw_proof != &proof.proof_data {
+                return Err(anyhow!("embedded result proof bytes do not match ZKProof"));
+            }
+        }
+
+        let context = self.authorized_tasks.get(&result.task_id).ok_or_else(|| {
+            anyhow!(
+                "no authorized task context for task_id '{}'",
+                result.task_id
+            )
+        })?;
+
+        let verifier = self
+            .trusted_vk_store
+            .get(&context.circuit_id, &context.verification_key_fingerprint)?;
+
+        let commitment = verifier.verify_against_context(
+            context,
+            &result.output,
+            proof,
+            claim,
+            expected_epoch,
+        )?;
+
+        Ok(commitment)
+    }
+
+    /// Verify a protected task result together with an authenticated [`WorkerExecutionReceipt`]
+    /// attributing `(task_id, worker_node_id, input_digest, result_digest, epoch)`.
+    ///
+    /// Note: Authenticated execution receipts establish worker attribution only; they do NOT
+    /// independently establish WASM execution correctness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_protected_result_with_receipt(
+        &self,
+        result: &TaskResult,
+        proof: Option<&ZKProof>,
+        receipt: Option<&WorkerExecutionReceipt>,
+        expected_epoch: u64,
+        claim: ExecutionIntegrityClaim,
+        registry: &mut TrustRegistry,
+        now_epoch_secs: u64,
+    ) -> Result<CanonicalTaskCommitment> {
+        let receipt = receipt.ok_or_else(|| anyhow!("missing required WorkerExecutionReceipt"))?;
+        let commitment = self.verify_protected_result(result, proof, expected_epoch, claim)?;
+        let context = self.authorized_tasks.get(&result.task_id).expect("checked");
+        receipt.verify_against_context(
+            context,
+            &result.node_id,
+            &commitment.result_digest,
+            registry,
+            now_epoch_secs,
+        )?;
+        Ok(commitment)
+    }
+
+    /// Plan bounded deadline-aware reassignment for tasks stranded by worker loss or outage.
+    pub fn plan_bounded_reassignment(
+        &self,
+        tasks_needing_recovery: &[ReassignableTask],
+        unavailable_nodes: &HashSet<String>,
+        now_ms: u64,
+        policy: &ReassignmentPolicy,
+    ) -> ReassignmentBatchReport {
+        let mut snapshots: Vec<WorkerCapacitySnapshot> = self
+            .nodes
+            .iter()
+            .map(|(node_id, node)| WorkerCapacitySnapshot {
+                node_id: node_id.clone(),
+                available_compute_mb: (((100.0
+                    - node.telemetry.memory_usage_percent.clamp(0.0, 100.0))
+                    / 100.0)
+                    * 1024.0)
+                    .round() as u32,
+                queued_exec_ms: 0,
+                estimated_latency_ms: node.telemetry.avg_latency_ms,
+                health_score: node.health_score(),
+                bandwidth_mbps: node.telemetry.bandwidth_mbps,
+                available: !node.is_safe_mode() && !unavailable_nodes.contains(node_id),
+            })
+            .collect();
+        snapshots.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        BoundedDeadlineReassigner::plan_reassignment(
+            tasks_needing_recovery,
+            &mut snapshots,
+            unavailable_nodes,
+            now_ms,
+            policy,
+        )
     }
 
     /// Register a new node in the mesh

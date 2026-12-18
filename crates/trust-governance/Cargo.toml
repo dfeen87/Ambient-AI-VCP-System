@@ -1,0 +1,15 @@
+[package]
+name = "trust-governance"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "Structural trust governance, hybrid Ed25519 + ML-DSA-65 authorization, and canonical task commitments for Ambient AI + VCP"
+
+[dependencies]
+ml-dsa.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha3.workspace = true
+thiserror.workspace = true

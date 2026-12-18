@@ -17,6 +17,7 @@ tracing-subscriber.workspace = true
 # Internal crates
 ambient-node = { path = "../ambient-node" }
 mesh-coordinator = { path = "../mesh-coordinator" }
+trust-governance = { path = "../trust-governance" }
 zk-prover = { path = "../zk-prover" }
 federated-learning = { path = "../federated-learning" }
 wasm-engine = { path = "../wasm-engine" }
@@ -29,14 +30,14 @@ tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 
 # API utilities
 utoipa = { version = "4.2", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "6.0", features = ["axum"] }
 
 # Additional utilities
 uuid = { version = "1.10", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "serde"] }
 
-# Database
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "migrate"] }
+# Database (PostgreSQL-only sqlx-core + sqlx-postgres; excludes unused sqlx-mysql/sqlx-sqlite drivers)
+sqlx-core = { version = "0.8", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "migrate", "time", "uuid"] }
+sqlx-postgres = { version = "0.8", features = ["time", "uuid", "migrate", "json"] }
 
 # Authentication
 jsonwebtoken = "9.3"
@@ -52,7 +53,7 @@ sha2 = "0.10"
 rand = "0.8"
 
 # Metrics
-prometheus = "0.13"
+prometheus.workspace = true
 lazy_static = "1.4"
 
 # Environment variables

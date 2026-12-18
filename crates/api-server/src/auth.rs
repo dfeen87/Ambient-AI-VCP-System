@@ -9,12 +9,12 @@
 /// - Password hashing with bcrypt
 use crate::error::{ApiError, ApiResult};
 use axum::{extract::FromRequestParts, http::request::Parts};
-use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::Once;
+use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -149,15 +149,15 @@ pub struct Claims {
 impl Claims {
     /// Create new claims for a user
     pub fn new(user_id: String, username: String, role: String, expiration_hours: i64) -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let expiration = now + Duration::hours(expiration_hours);
 
         Self {
             sub: user_id,
             username,
             role,
-            exp: expiration.timestamp(),
-            iat: now.timestamp(),
+            exp: expiration.unix_timestamp(),
+            iat: now.unix_timestamp(),
         }
     }
 }

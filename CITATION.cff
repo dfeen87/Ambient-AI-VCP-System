@@ -2,15 +2,15 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "Ambient AI + VCP System"
-abstract: "A production-ready implementation of a Verifiable Computation Protocol (VCP) that orchestrates AI workloads across heterogeneous edge devices with cryptographic verification, zero-knowledge proofs, and comprehensive input validation."
+abstract: "An engineering-qualified distributed verifiable computing and resilient connectivity research platform orchestrating WASM workloads, hybrid Ed25519 + ML-DSA-65 governed authorization, structured egress enforcement, and experimental Groth16/BN254 commitment-consistency verification."
 authors:
   - family-names: "Feeney Jr."
     given-names: "Don Michael"
 repository-code: "https://github.com/dfeen87/Ambient-AI-VCP-System"
 url: "https://github.com/dfeen87/Ambient-AI-VCP-System"
 license: MIT
-version: 3.2.0
-date-released: 2026-04-05
+version: 4.0.0
+date-released: 2026-12-16
 keywords:
   - "verifiable computation"
   - "zero-knowledge proofs"

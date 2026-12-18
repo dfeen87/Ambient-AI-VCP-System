@@ -1,0 +1,7 @@
+# Phase 4B scientific integrity follow-up
+
+Status: **corrected candidate verified on hosted CI**. The corrected code and evidence at PR head `5eedfaeb99c4455474c9ce9b32605fd5e32e78db` passed all ten jobs, including the mandatory gate, in [hosted CI run 757](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50316772666). GitHub tested merge commit `e193cdfa14a074f709f59c80529ab6210eea9219`, whose tree is identical to the PR head tree. The committed canonical digest and both hosted replays were `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`. The follow-up documentation commit does not change that verified code or evidence.
+
+The campaign records actual invalid-result submissions and acceptance outcomes, makes missing metrics null, labels measurement provenance, identifies the historical baseline as modeled, and narrows S9 to the operations exercised. S8 verifies identities, rejection reasons, cumulative capacity and projected deadlines; an assignment is not an observed completion. Small finite quorum and dependency-cut oracles are included; the latter exposed a prior-failure propagation defect corrected in trust governance.
+
+The verification is scoped to the corrected code and synthetic campaign. Historical baseline outcomes remain modeled, task completion remains unobserved, and the finite oracles do not prove universal security. No merge or release is implied.

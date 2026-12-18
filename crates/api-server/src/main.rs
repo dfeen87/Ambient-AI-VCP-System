@@ -22,7 +22,9 @@ async fn main() -> Result<()> {
     // Validate secret configuration before startup proceeds in production
     api_server::auth::validate_hash_pepper_configuration()?;
 
-    // Initialize database connection
+    // Initialize database connection and protected governance mode
+    let protected_mode = AppState::resolve_protected_mode_from_env()
+        .map_err(|e| anyhow::anyhow!("Deployment profile check failed: {e:?}"))?;
     let pool = if let Some(db_config) = db::DatabaseConfig::from_env()? {
         let pool = db::create_pool(&db_config).await?;
 
@@ -33,6 +35,10 @@ async fn main() -> Result<()> {
         db::health_check(&pool).await?;
         info!("Database connection established and verified");
         Some(pool)
+    } else if protected_mode {
+        anyhow::bail!(
+            "Protected startup aborted: AMBIENT_PROTECTED_MODE is enabled but no database is configured"
+        );
     } else {
         tracing::warn!("Starting in stateless mode (no database configured)");
         None
@@ -50,9 +56,20 @@ async fn main() -> Result<()> {
 
     let addr = format!("0.0.0.0:{}", port);
 
-    // Create application state
+    // Create application state and enforce startup governance persistence load (R1)
     let auth_config = api_server::auth::AuthConfig::from_env()?;
-    let state = Arc::new(AppState::new(pool).with_auth_config(auth_config));
+    let state = Arc::new(
+        AppState::new(pool)
+            .with_auth_config(auth_config)
+            .with_protected_mode(protected_mode),
+    );
+    state.bootstrap_protected_startup().await?;
+    let loaded_epoch = state.current_governance_epoch().await?;
+    info!(
+        protected_mode,
+        governance_epoch = loaded_epoch,
+        "Governance startup initialization completed"
+    );
 
     let monitor_interval_seconds = AppState::connect_session_monitor_interval_seconds();
     let monitor_state = Arc::clone(&state);

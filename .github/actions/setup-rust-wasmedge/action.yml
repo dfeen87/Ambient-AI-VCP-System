@@ -1,0 +1,93 @@
+name: "Setup Pinned Rust and Verified WasmEdge 0.13.5"
+description: "Installs the pinned Rust toolchain, caches Cargo dependencies keyed on Cargo.lock, and optionally installs SHA-256 verified WasmEdge 0.13.5."
+inputs:
+  install_wasmedge:
+    description: "Whether to install WasmEdge 0.13.5 C SDK"
+    required: false
+    default: "true"
+  toolchain:
+    description: "Optional Rust toolchain override (defaults to rust-toolchain.toml)"
+    required: false
+    default: ""
+  cache_prefix:
+    description: "Prefix for Cargo target cache key"
+    required: false
+    default: "default"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve requested Rust toolchain
+      id: rust
+      shell: bash
+      env:
+        TOOLCHAIN_OVERRIDE: ${{ inputs.toolchain }}
+      run: |
+        set -euo pipefail
+        channel="${TOOLCHAIN_OVERRIDE}"
+        if [ -z "${channel}" ]; then
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+        fi
+        test -n "${channel}"
+        echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
+
+    - name: Install resolved Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ steps.rust.outputs.channel }}
+        components: rustfmt, clippy
+
+    - name: Export resolved Rust toolchain
+      shell: bash
+      env:
+        RESOLVED_TOOLCHAIN: ${{ steps.rust.outputs.channel }}
+      run: echo "RUSTUP_TOOLCHAIN=${RESOLVED_TOOLCHAIN}" >> "${GITHUB_ENV}"
+
+    - name: Cache Cargo registry
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: ${{ runner.os }}-cargo-reg-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache Cargo git checkouts
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ~/.cargo/git/db
+        key: ${{ runner.os }}-cargo-git-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache Cargo target directory
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: target
+        key: ${{ runner.os }}-target-${{ inputs.cache_prefix }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-target-${{ inputs.cache_prefix }}-
+
+    - name: Install SHA-256 verified WasmEdge 0.13.5
+      if: inputs.install_wasmedge == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        WASMEDGE_VERSION="0.13.5"
+        WASMEDGE_ARCHIVE="WasmEdge-${WASMEDGE_VERSION}-ubuntu20.04_x86_64.tar.gz"
+        WASMEDGE_SHA256="0a27084e3a8d19e4075229dc6a7a389d8b1df83ac18a4156e3e45872126d350d"
+        curl -sSfL "https://github.com/WasmEdge/WasmEdge/releases/download/${WASMEDGE_VERSION}/${WASMEDGE_ARCHIVE}" -o "/tmp/${WASMEDGE_ARCHIVE}"
+        echo "${WASMEDGE_SHA256}  /tmp/${WASMEDGE_ARCHIVE}" | sha256sum -c -
+        mkdir -p "${HOME}/.wasmedge"
+        tar -xzf "/tmp/${WASMEDGE_ARCHIVE}" -C "${HOME}/.wasmedge" --strip-components=1
+        rm -f "/tmp/${WASMEDGE_ARCHIVE}"
+        echo "${HOME}/.wasmedge/bin" >> "${GITHUB_PATH}"
+        echo "WASMEDGE_DIR=${HOME}/.wasmedge" >> "${GITHUB_ENV}"
+        echo "WASMEDGE_INCLUDE_DIR=${HOME}/.wasmedge/include" >> "${GITHUB_ENV}"
+        echo "WASMEDGE_LIB_DIR=${HOME}/.wasmedge/lib" >> "${GITHUB_ENV}"
+        echo "LD_LIBRARY_PATH=${HOME}/.wasmedge/lib:${LD_LIBRARY_PATH:-}" >> "${GITHUB_ENV}"
+        "${HOME}/.wasmedge/bin/wasmedge" --version
+
+    - name: Record toolchain and environment versions
+      shell: bash
+      run: |
+        rustc --version
+        cargo --version
+        sha256sum Cargo.lock rust-toolchain.toml

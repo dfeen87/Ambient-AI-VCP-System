@@ -10,6 +10,7 @@ pub mod feen;
 pub mod gateway;
 pub mod health;
 pub mod offline;
+pub mod policy_enforcement;
 pub mod reputation;
 pub mod telemetry;
 
@@ -35,6 +36,7 @@ pub use connectivity::*;
 pub use gateway::*;
 pub use health::*;
 pub use offline::*;
+pub use policy_enforcement::*;
 pub use reputation::*;
 pub use telemetry::*;
 
