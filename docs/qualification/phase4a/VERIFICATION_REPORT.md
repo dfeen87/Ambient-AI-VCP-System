@@ -1,5 +1,7 @@
 # Phase 4A Verification Report
 
+> **Historical Phase 4A record:** The historical CI configuration described below is retained for context. The verified checkpoint `5a4a1d3cce52896f5379a4630d5786a3cc752030` uses the current pinned toolchain, committed lockfile, and WasmEdge 0.13.5 setup; see [CI qualification](../phase4c/CI_QUALIFICATION.md).
+
 **Branch:** `feat/v4-resilient-infrastructure`  
 **Baseline Commit (`main`):** `92b641d3b7164f39e9f94bc192880145eab283dd`  
 **OS / Toolchain (Local):** macOS (`rustc 1.93.1`, `cargo 1.93.1`)
@@ -52,4 +54,4 @@
 ## 3. Unavailable / Conditional Checks Recorded Locally
 
 1. **PostgreSQL DB-backed tests (`test_phase4a_db_submit_task_result_enforces_context_bound_proof` and `migration_sql_smoke`):** Not executed against a live database locally (`docker not running`, no `TEST_DATABASE_URL`). `migration_sql_smoke` is executed by hosted CI (`Migrations` job against PostgreSQL 16).
-2. **`wasm-runtime` (WasmEdge native) & `ambient-node` Linux `discovery.rs` test:** WasmEdge is not installed locally on macOS; `test_interface_discovery` is a pre-existing Linux-only test in `ambient-node`. Hosted CI (`Test` and `Build` jobs on `ubuntu-latest`) installs WasmEdge 0.13.4 and runs full `cargo test --verbose --all`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --verbose`.
+2. **`wasm-runtime` (WasmEdge native) & `ambient-node` Linux `discovery.rs` test:** WasmEdge is not installed locally on macOS; `test_interface_discovery` is a pre-existing Linux-only test in `ambient-node`. The historical Phase 4A CI (`Test` and `Build` jobs on `ubuntu-latest`) installed WasmEdge 0.13.4 and ran full `cargo test --verbose --all`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release --verbose`.

@@ -3,7 +3,8 @@
 **Author:** Don Michael Feeney Jr.  
 **Repository:** `https://github.com/dfeen87/Ambient-AI-VCP-System`  
 **Branch / PR:** `feat/v4-resilient-infrastructure` / PR #266  
-**Code Candidate Commit:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`  
+**Verified checkpoint:** `5a4a1d3cce52896f5379a4630d5786a3cc752030` ([run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779), all ten jobs passed)
+**Historical Phase 4C candidate:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`
 **Prior Checkpoint:** `3d3733b52e269197f17368bfa3c44f66f3951fa5`  
 **Target Release:** `v4.0.0` (DO NOT merge, tag, or publish without explicit author approval)
 
@@ -19,7 +20,7 @@ Phase 4C completes the pre-experimental implementation hardening, dependency rem
    - Upgraded `ark-*` `0.5 -> 0.6/0.6.1` (`tracing-subscriber@0.2.25` CVE eliminated).
    - Split `sqlx` meta-crate into PostgreSQL-only `sqlx-core` + `sqlx-postgres` (`rsa@0.9.10` & `libsqlite3-sys@0.30.1` CVEs eliminated).
    - Upgraded runtime `ambient-node` HTTP client to `reqwest@0.12.28` (`ring` backend, keeping `deny.toml` compliant).
-   - Audited & transparently left the remaining `8` un-remediable `wasmedge-sys@0.17.5` `[build-dependencies] reqwest@0.11.27` CVEs un-suppressed in CI (`cargo-audit` / `Qualification Gate` intentionally blocked pending author review).
+   - At `f5b81c1`, eight `wasmedge-sys` optional build-dependency advisories remained and blocked the gate. The later vendored `wasmedge-sys` patch removes the old `reqwest@0.11.27` build dependency and disables `standalone`; run 758 passed the advisory scan, cargo-deny and SBOM steps. The historical failure remains documented below and in the advisory disposition.
 2. **Native WasmEdge `0.13.5` Runtime (`crates/wasm-engine/src/lib.rs`):**
    - Fixed all 5 `wasmedge-sdk@0.13.2` API errors, enforced default-deny WASI/host imports, memory limits, cost-table instruction bounds, timeouts, and deterministic repeated verification.
    - Hosted `Native WasmEdge Runtime Qualification` passed (`6/6`, covering 9 sandbox scenarios).
@@ -34,22 +35,17 @@ Phase 4C completes the pre-experimental implementation hardening, dependency rem
 
 ## 2. Hosted & Local Verification Status
 
+**Current:** run 758 passed all ten jobs at the verified checkpoint. Run 757 passed the corrected campaign; run 758 also replayed it against the committed canonical digest. The earlier `f5b81c1` failure below is preserved as history, not current status.
+
 - **Hosted CI Run `49924226880` (`f5b81c1`):** **8/10 jobs passed** (`Core`, `Rust Beta`, `resilience-simulation`, `Native WasmEdge Runtime Qualification`, `Docker Image Build, Startup & Health Check`, `database-integration`, `security-assurance`, `Protected Gateway, Proxy & Multi-Backhaul Continuity`). **`supply-chain`** failed at `cargo-audit` (`8` `wasmedge-sys` build-dep CVEs), intentionally blocking **`Qualification Gate`**.
-- **Phase 4B Baseline Integrity:** `docs/qualification/phase4b/*`, `crates/mesh-coordinator/tests/phase4b_simulation_campaign.rs`, and `.github/workflows/resilience-simulation.yml` remain preserved at `3d3733b52e269197f17368bfa3c44f66f3951fa5` per `SCIENTIFIC_INTEGRITY_FOLLOWUP.md`.
+- **Phase 4B evidence:** the earlier campaign was subsequently corrected. It records modeled historical baseline outcomes, observed candidate checks, null unavailable metrics, and per-measurement provenance. The historical baseline executable was not run. The bounded quorum and dependency-cut oracles and assignment checks have passed; this is not a full formal proof or evidence of observed task completion.
 
 ---
 
-## 3. Author Decisions & Next Phases (Not Executed Yet)
+## 3. Remaining Review and Research Obligations
 
-### Pending Author Review Decision at Phase 4C Gate
+RR-01 and RR-03 are resolved for the verified checkpoint; they no longer require the old exception-or-FFI decision. The protected gateway and proxy DNS rebinding mitigation in RR-07 is verified within its stated path and resolver/connector scope; other outbound paths and deployment assumptions remain open. The bounded finite-oracle portion of RR-08 is complete; general formal proof, refinement, broader temporal/scheduling oracles and deployed-system validation remain open.
 
-1. **Resolution of `RR-01` (`8` `wasmedge-sys` build-dependency CVEs blocking `supply-chain`):**
-   - Option A: Authorize a narrowly documented CI advisory ignore scoped **only** to those 8 `wasmedge-sys` optional `standalone` build-dependency advisories (with automated proof check that `reqwest@0.11.27` remains absent from runtime/default dependency trees) so `cargo-deny`, SPDX SBOM, and `Qualification Gate` can unblock; **or**
-   - Option B: Replace `wasmedge-sdk@0.13.2` with raw C FFI bindings against `libwasmedge.so` (eliminating `wasmedge-sys` `[build-dependencies]`).
+Historical proposals for later Phase 4D and 4E work remain **unexecuted except for the bounded checks now completed**. They include a matched frozen `v3.2.0` baseline execution; at least 10,000 deterministic configurations and 100,000 seeded stochastic trials; substantive compound-failure experiments; and an observation ledger. These are proposed research goals, not achieved results or release claims. Any expansion needs a separate authorized scope.
 
-### Unexecuted Follow-Up Phases (Out of Phase 4C Scope)
-
-- **Phase 4D — Mathematical Correspondence and Independent Verification:**
-  - Independent small-domain reference oracles (`DependencyGraph` min-cut enumeration, exact `3c + 2f < n` Byzantine intersection boundary enumeration, temporal revocation/epoch/restart boundary oracle, workload feasibility & capacity oracle) and systematic counterexample discovery.
-- **Phase 4E — Robust Experimental Simulation and Final Scientific Qualification:**
-  - Matched frozen `v3.2.0` (`92b641d3`) baseline correspondence execution, `>= 10,000` deterministic configuration evaluations, `>= 100,000` seeded stochastic trial evaluations across multiple independent seeds, compound cryptographic/computational/telecommunications/infrastructure failure trials, machine-readable SHA-256 observation ledger, and final `v4.0.0` scientific qualification reports.
+The verified checkpoint is an engineering-qualified research platform, not unconditional production assurance. Protected deployment requires the appropriate flags and configured governance; dependency isolation, trusted storage/time, native execution limitations, network scope, classical Groth16 soundness and bounded offline freshness remain relevant. No merge, tag, or release is authorized by this handoff.

@@ -1,10 +1,35 @@
 # Phase 4C — CI Qualification Report
 
-**Code Candidate Commit:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`  
-**Hosted CI Run URL:** [`https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880`](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880)  
-**Aggregate Gate Status:** **`failure`** (8 of 10 jobs green; `supply-chain` intentionally kept failing at `cargo-audit` for 8 upstream `wasmedge-sys` build-dependency CVEs, blocking `Qualification Gate`)
+**Historical code candidate:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`
+**Historical hosted CI run:** [`https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880`](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880)
+**Historical aggregate gate status:** **`failure`** (8 of 10 jobs green; `supply-chain` intentionally kept failing at `cargo-audit` for 8 upstream `wasmedge-sys` build-dependency CVEs, blocking `Qualification Gate`)
 
 ---
+
+## Current verified checkpoint: hosted run 758
+
+PR head `5a4a1d3cce52896f5379a4630d5786a3cc752030` passed [run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779). GitHub tested merge commit `5f5fc2de28a699c135f225b5052032700e988841`, whose tree `346ba1de6558ec718f33fbad3467978e58e60e04` is identical to that PR head tree. All ten jobs, including the mandatory qualification gate, completed successfully:
+
+| Job | Job ID | Result |
+|---|---:|---|
+| Core format, clippy, tests and build | 155212668790 | success |
+| Rust beta advisory compatibility | 155212667905 | success |
+| Database integration | 155212668596 | success |
+| Resilience simulation and replay | 155212669107 | success |
+| Security assurance | 155212669125 | success |
+| Runtime: Docker and protected startup | 155212669162 | success |
+| Runtime: protected gateway and continuity | 155212669223 | success |
+| Runtime: native WasmEdge | 155212669394 | success |
+| Supply chain: audit, deny, hygiene and SBOM | 155212668974 | success |
+| Mandatory qualification gate | 155215834269 | success |
+
+The simulation job ran the finite reference tests and two campaign replays. The committed canonical digest and both replay digests matched `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`; it excludes measured local operation durations. The baseline is modeled and was not executed. This run verifies the checkpoint and tested fixtures, not universal security or a later commit.
+
+Run 758 used Rust `1.93.1` and `cargo-audit 0.23.0`; `cargo audit --file Cargo.lock`, cargo-deny, SBOM generation/upload, workflow hygiene, and the gate succeeded. Cargo audit reported four allowed unmaintained warnings. `deny.toml` contains a scoped ignore for `RUSTSEC-2026-0543` (chrono unmaintained), which is separate from cargo-audit; it did not suppress the eight historical vulnerability advisories. Cargo-deny also emitted duplicate-version warnings. See [dependency disposition](DEPENDENCY_ADVISORY_DISPOSITION.md).
+
+## Historical failure record
+
+The following is the contemporaneous report for run `49924226880` and its `f5b81c1` candidate, retained to preserve the failure and skipped-step history. It is not the current gate status.
 
 ## 1. Hosted CI Job Breakdown (`49924226880` on `f5b81c1`)
 
@@ -40,7 +65,7 @@ Observed local verification results run on Darwin / PostgreSQL 15 after `f5b81c1
 
 ## 3. Gate Integrity Attestation
 
-- No tests were ignored (`ignored = 0` across all hosted CI runs).
-- No `.audit.toml` exclusions, `--ignore RUSTSEC-*` flags, or `deny.toml` relaxations were added.
+- For the listed historical run, the displayed test summaries recorded `ignored = 0`; this is not a claim about every hosted run.
+- At that historical checkpoint, the report recorded no advisory exclusions or policy relaxations. The current scoped cargo-deny chrono ignore is disclosed above.
 - Pinned toolchains (`1.93.1`), `--locked` resolution, SHA-pinned third-party GitHub Actions, SHA-256 WasmEdge download verification, and strict `Qualification Gate` enforcement remain intact.
-- Documentation commits affecting only `docs/**` do not alter Rust sources; CI re-execution on the final PR #266 HEAD commit confirms consistent hosted pipeline behavior.
+- The historical record does not attest to subsequent commits; use the checkpoint-specific result above.

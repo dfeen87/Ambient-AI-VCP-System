@@ -1,17 +1,26 @@
 # Phase 4C — Dependency Advisory Disposition
 
-**Code Candidate Commit:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`  
+**Verified checkpoint:** `5a4a1d3cce52896f5379a4630d5786a3cc752030` ([CI run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779))
+**Historical candidate:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`
 **Prior Baseline Commit (18 CVEs):** `3d3733b52e269197f17368bfa3c44f66f3951fa5` (CI Run `49913413490`)  
-**Current Scanner Version:** `cargo-audit 0.23.0` (Advisory DB: `1651` security advisories, `455` locked crate dependencies)  
-**Latest Hosted Supply-Chain Execution:** CI Run [`49924226880`](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880/job/153870640325)
+**Checkpoint scanner:** `cargo-audit 0.23.0`; run 758 scanned 424 locked packages and reported four allowed unmaintained warnings.
+**Historical failed supply-chain execution:** CI Run [`49924226880`](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880/job/153870640325)
 
 ---
 
-## 1. Security Property & Policy Commitment
+## Current disposition at run 758
+
+The repository patches `wasmedge-sys@0.17.5` through `[patch.crates-io]` to `vendor/wasmedge-sys`. The patch removes its obsolete `reqwest@0.11` build downloader and rejects the `standalone` feature at compile time; native WasmEdge 0.13.5 is installed with SHA-256 verification. The committed lockfile contains `reqwest@0.12.28` and does not contain `reqwest@0.11.27` or `rustls-pemfile@1.0.4`. The eight historical advisories therefore no longer enter through the old downloader path. Maintain the local patch and upstream provenance, and reassess future advisories.
+
+[Supply-chain job 155212668974](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779/job/155212668974) passed `cargo audit --file Cargo.lock`, cargo-deny, SBOM generation/upload and workflow hygiene. Cargo-audit emitted four allowed unmaintained warnings: `chrono@0.4.46`, `derivative@2.2.0`, `paste@1.0.15`, and `proc-macro-error@1.0.4`. The current `deny.toml` separately contains an ignore for `RUSTSEC-2026-0543` (chrono unmaintained); the cargo-deny log indicates that advisory was not encountered in its active graph. This is not an ignore for the eight historical vulnerabilities. Cargo-deny also emits duplicate-version warnings. The scan's result is bounded by its lockfile, configuration and advisory database at that run.
+
+The following detailed ledger describes the **historical `f5b81c1` state**. Its eight-advisory failure, old package graph, warning count, and proposed author decision are preserved as history; they do not describe the verified checkpoint.
+
+## 1. Security Property & Policy Commitment (historical)
 
 - **Security Property:** Eliminate all remediable known vulnerabilities in `Cargo.lock` across runtime, optional, and build-time dependency graphs without using blanket advisory exclusions, scanner suppression, feature hiding, or license policy weakening (`deny.toml`).
 - **Assumptions:** RustSec advisory metadata (`advisory-db`) accurately catalogs published vulnerabilities across resolved `Cargo.lock` entries.
-- **Authoritative Enforcement Boundary:** Locked workspace dependency resolution (`Cargo.toml`, `Cargo.lock`) verified by `.github/workflows/supply-chain.yml` (`cargo audit --locked` and `cargo deny check`).
+- **Authoritative Enforcement Boundary:** Locked workspace dependency resolution (`Cargo.toml`, `Cargo.lock`) verified by `.github/workflows/supply-chain.yml` (`cargo audit --file Cargo.lock` and `cargo deny check --locked`).
 - **Verification Witnesses:**
   - Baseline failure ledger: Hosted CI Run `49913413490` (`18 vulnerabilities found`, `5 allowed warnings`).
   - Post-remediation ledger: Local `~/.cargo/bin/cargo-audit audit --file Cargo.lock` & Hosted CI Run `49924226880` (`8 vulnerabilities found`, `5 allowed warnings`, `AUDIT_EXIT=1`).
@@ -41,9 +50,9 @@
 
 ---
 
-### 2.2 Remaining Un-Remediable Upstream Advisories (8 of 18 Blocking Gate)
+### 2.2 Historical Remaining Upstream Advisories (8 of 18 Blocked the Historical Gate)
 
-All 8 remaining CVEs in `Cargo.lock` trace to a **single upstream build dependency**:
+At historical checkpoint `f5b81c1`, all 8 remaining advisories in its lockfile traced to a **single upstream build dependency**:
 
 ```text
 wasm-engine v4.0.0
@@ -72,13 +81,13 @@ wasm-engine v4.0.0
 2. Even inspecting newer upstream `wasmedge-sys` releases up through `wasmedge-sys@0.21.1` / `wasmedge-sdk@0.17.1`, `wasmedge-sys/Cargo.toml` continues to declare `[build-dependencies.reqwest] version = "0.11"`, causing Cargo lockfile resolution (`Cargo.lock`) to include `reqwest@0.11.27` regardless of enabled features.
 3. Eliminating these 8 entries from `Cargo.lock` would require forking/patching `wasmedge-sys` or writing custom raw C FFI bindings against `libwasmedge.so`, which constitutes a disproportionate architectural change.
 
-**Disposition Decision:** Consistent with Phase 4C Section 3, **no advisories were suppressed**, `cargo-audit` remains un-ignored, and **`Qualification Gate` remains blocked (`failure` in CI run `49924226880`) pending explicit author sign-off** on either scoped build-dep exception or custom FFI replacement.
+**Historical disposition:** At `f5b81c1`, no vulnerability exception was applied and the gate failed in run `49924226880`; the patch described in the current disposition later removed the old dependency path. No FFI replacement or exception to the eight historical advisories was used.
 
 ---
 
-## 3. Unmaintained Crate Warnings (Allowed Non-Vulnerability Advisories)
+## 3. Historical Unmaintained Crate Warnings (`f5b81c1`)
 
-`cargo-audit 0.23.0` reports 5 `unmaintained` warnings (exit status `0` unless vulnerabilities exist):
+At that historical checkpoint `cargo-audit 0.23.0` reported 5 `unmaintained` warnings (exit status `0` unless vulnerabilities exist):
 
 | Advisory ID | Crate & Version | Direct / Transitive Parent (`Cargo.lock`) | Applicability & Risk |
 | :--- | :--- | :--- | :--- |

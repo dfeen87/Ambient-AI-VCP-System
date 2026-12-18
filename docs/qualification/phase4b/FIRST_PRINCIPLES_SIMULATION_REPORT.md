@@ -1,6 +1,6 @@
 # Phase 4B Simulation Qualification Report
 
-The historical v3.2.0 commit was not executed. All baseline outcomes below are modeled assumptions, not measurements of that implementation. Candidate checks use deterministic synthetic fixtures and include analytical evaluations; see per-measurement provenance in the JSON. The hosted engineering baseline is commit `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c`, [CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816), whose ten jobs passed. This does not verify later changes.
+The historical v3.2.0 commit was not executed. All baseline outcomes below are modeled assumptions, not measurements of that implementation. Candidate checks use deterministic synthetic fixtures and include analytical evaluations; see per-measurement provenance in the JSON. The prior engineering checkpoint `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c` passed [CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816); the corrected checkpoint `5a4a1d3cce52896f5379a4630d5786a3cc752030` passed [run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779).
 
 | Scenario | Candidate legitimate accepted / attempted | Candidate adversarial rejected / attempted | Invalid results attempted / accepted |
 |---|---:|---:|---:|

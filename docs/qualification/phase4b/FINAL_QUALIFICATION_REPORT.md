@@ -12,12 +12,12 @@
 
 ## 1. Executive Summary
 
-Phase 4B completes the remediation of intermediate audit findings **F1–F7**, strengthens distributed continuity and bounded workload reassignment, validates database migrations and transactional execution against a live PostgreSQL instance, and produces a deterministic first-principles comparative evaluation (`v3.2.0` vs `v4.0.0`).
+Phase 4B completes the remediation of intermediate audit findings **F1–F7**, strengthens distributed continuity and bounded workload reassignment, validates database migrations and transactional execution against a live PostgreSQL instance, and produces deterministic candidate checks alongside an explicitly modeled `v3.2.0` reference. The historical baseline executable was not run.
 
 Across the final `v4.0.0` local verification pass (including live PostgreSQL 15.13 with `DATABASE_URL` and `TEST_DATABASE_URL` configured):
 - **379 tests passed** across workspace unit and integration suites (`41` `ailee-trust-layer`, `18` `federated-learning`, `44` `mesh-coordinator`, `9` `trust-governance`, `9` `zk-prover`, `6` `wasm-engine` default, `175` `ambient-node`, `77` `api-server` including all 28 live-DB `integration_test` cases and `migration_sql_smoke`).
 - **1 local macOS host-OS failure** (pre-existing): `ambient_node::connectivity::backhaul::discovery::tests::test_interface_discovery`, which exercises Linux network interface discovery.
-- **1 feature configuration verified on hosted CI only:** `wasm-engine --features wasm-runtime` (requires WasmEdge 0.13.4 C SDK installed in Ubuntu CI).
+- **1 feature configuration verified on hosted CI only:** `wasm-engine --features wasm-runtime` (the current Ubuntu workflow installs the verified WasmEdge 0.13.5 C SDK).
 
 ---
 
@@ -38,14 +38,14 @@ Full technical analysis resides in [`CORRECTIVE_AUDIT.md`](CORRECTIVE_AUDIT.md).
 ## 3. Distributed Continuity, Simulation, & CI Qualification
 
 - **Bounded Deadline-Aware Reassignment:** `BoundedDeadlineReassigner` (`crates/mesh-coordinator/src/assignment.rs`) enforces finite `max_reassignments_per_task`, greedy worker capacity deduction (preventing memory over-commitment), and explicit labeling separating `UnitCapacityPreemptive` EDF applicability from `HeterogeneousIndivisibleNonPreemptive` feasibility.
-- **Comparative Simulation Campaign (`v3.2.0` vs `v4.0.0`):** Executed 9 deterministic seeded scenarios (`crates/mesh-coordinator/tests/phase4b_simulation_campaign.rs`, output in [`simulation_results.json`](simulation_results.json) and summarized in [`FIRST_PRINCIPLES_SIMULATION_REPORT.md`](FIRST_PRINCIPLES_SIMULATION_REPORT.md)). Candidate `v4.0.0` achieved **0 unsafe acceptances** across 15 adversarial operations (`S1`–`S9`) vs **13 unsafe acceptances** in `v3.2.0` legacy/abstract models.
+- **Synthetic qualification campaign:** Nine seeded scenarios combine candidate implementation checks and finite analytical evaluations. The JSON reports zero unsafe acceptances across 15 classified candidate adversarial checks, including analytical checks; these are not all executed attacks. It records one attempted invalid-result submission and zero acceptances. Historical `v3.2.0` outcomes are modeled assumptions, not measurements or an executed baseline. See [`FIRST_PRINCIPLES_SIMULATION_REPORT.md`](FIRST_PRINCIPLES_SIMULATION_REPORT.md) and [`simulation_results.json`](simulation_results.json).
 - **Database & CI Remediation:** During live DB testing locally, we discovered and remediated a pre-existing foreign-key failure in older tests inside `crates/api-server/tests/integration_test.rs` (seeding `users` rows matching `fk_nodes_owner` / `creator_id`, and updating `test_completed_task_marks_assignments_disconnected` to invoke `complete_task_if_running` explicitly). `.github/workflows/ci.yml` was updated to run native Ubuntu PostgreSQL (removing Docker Hub `postgres:16` rate-limit failures), execute `integration_test -- --test-threads=1`, and execute `wasm-engine --features wasm-runtime`.
 
 ---
 
 ## 4. Explicit Qualifications & Non-Claims
 
-The `v4.0.0` release establishes an **engineering-qualified research platform**, not unconditional production security:
+The `v4.0.0` candidate is an **engineering-qualified research platform**, not unconditional production security or an authorized release:
 1. **Hybrid Authorization != Unconditional Root Independence:** Combining Ed25519 and ML-DSA-65 requires distinct administrative, hardware, and software dependencies (`DependencyGraph::analyze_shared_roots`) to avoid single-point compromise.
 2. **Quorum Arithmetic != Consensus Protocol:** `3c + 2f < n` (`q* = n - c - f`) qualifies static committee overlap only and does not implement a full Byzantine consensus/view-change state machine.
 3. **Commitment Consistency & Receipts != Execution Proof:** Groth16 `CommitmentConsistencyCircuit` and `WorkerExecutionReceipt` establish algebraic context binding and worker attribution, not arbitrary WASM execution integrity.

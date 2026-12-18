@@ -1,57 +1,36 @@
-# Reproducibility & Verification Record (v4.0.0)
+# Reproducibility & Verification Record (v4.0.0 candidate)
 
-> This is a historical environment record; earlier toolchain statements below may be stale. The corrected code and evidence at PR head `5eedfaeb99c4455474c9ce9b32605fd5e32e78db` passed all ten jobs, including the mandatory gate, in [hosted CI run 757](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50316772666). GitHub tested merge commit `e193cdfa14a074f709f59c80529ab6210eea9219`, whose tree is identical to the PR head tree. The committed canonical digest and both hosted replays were `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`. The follow-up documentation commit does not change that verified code or evidence.
+## 1. Verified checkpoint and scope
 
-## 1. Toolchain & Environment
+PR head `5a4a1d3cce52896f5379a4630d5786a3cc752030` passed all ten jobs in [hosted CI run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779). GitHub checked merge commit `5f5fc2de28a699c135f225b5052032700e988841`, whose tree equals the PR head tree. The earlier local results below are historical, not a fresh execution on that checkpoint. A later documentation-only commit is not that tested commit.
 
-- **Rust Compiler:** `rustc 1.93.1 (01f6ddf75 2026-02-11)` (`aarch64-apple-darwin` local qualification host; hosted CI `ubuntu-latest` with `dtolnay/rust-toolchain@stable`)
-- **Cargo:** `cargo 1.93.1 (083ac5135 2025-12-15)`
-- **Local Live PostgreSQL:** PostgreSQL `15.13` (`/opt/homebrew/opt/postgresql@15/bin`)
-- **Hosted CI PostgreSQL:** Ubuntu native `postgresql` + `postgresql-client` installed directly in `.github/workflows/ci.yml` (`Migrations and Live DB Integration` job — remediating the Phase 4A Docker Hub `postgres:16` rate-limit/auth failure from run `49900287061`)
-- **Hosted CI WasmEdge:** WasmEdge `0.13.4` (`ubuntu-latest`)
+The repository-tracked `rust-toolchain.toml` pins Rust `1.93.1`; run 758 recorded `rustc 1.93.1 (01f6ddf75 2026-02-11)` and `cargo 1.93.1 (083ac5135 2025-12-15)` on Ubuntu. The beta compatibility job is advisory and uses beta rather than the pinned channel. Hosted native runtime tests use checksum-verified WasmEdge `0.13.5`; database qualification provisions native PostgreSQL. Runtime-feature tests need a compatible installed WasmEdge C SDK; database suites need a live PostgreSQL instance. Synthetic network fixtures are not carrier measurements.
 
-## 2. Dependency Resolution & Lockfile Pinning
+## 2. Locked inputs and dependency coordinates
 
-Note: Repository `.gitignore` excludes `Cargo.lock` from version control. Exact resolved crate coordinates observed in the active local lockfile (`Cargo.lock` SHA-256: `706f2614551168dfea4f0ec9b6d73166bfc3988f4636e0d92b7495accee13fce`) after bumping workspace version to `4.0.0`:
+`Cargo.lock` is tracked and locked workspace commands use `--locked`. The run-758 log recorded:
 
-| Crate / Role | Resolved Package Coordinate |
-|---|---|
-| Post-quantum ML-DSA-65 | `ml-dsa@0.1.3` (`features = ["zeroize"]`) |
-| Classical Ed25519 + CSPRNG | `ring@0.17.14` |
-| Domain-separated digest (`SHA3-256`) | `sha3@0.10.9` |
-| Proof system (Groth16 / BN254) | `ark-groth16@0.5.0`, `ark-bn254@0.5.0` |
-| Database / PostgreSQL migrations | `sqlx@0.8.6` |
-| Async runtime & HTTP framework | `tokio@1.54.2`, `axum@0.7.9` |
+- `Cargo.lock` SHA-256: `d180e08e2c66ac1183e1636c7147a990c5396ea8fea362dfe5ac6f4aadb43902`
+- `rust-toolchain.toml` SHA-256: `3b685c1a00755bcc15184ae19c29a9da1c425850f9a8695bc1ab3f879d7a6130`
+- Selected locked versions: `ml-dsa@0.1.3`, `ring@0.17.14`, `ark-groth16@0.6.0`, `ark-bn254@0.6.0`, `sqlx-core@0.8.6`, `sqlx-postgres@0.8.6`, `tokio@1.54.2`, `axum@0.7.9`, `reqwest@0.12.28`, and `wasmedge-sdk@0.13.2` with locally patched `wasmedge-sys@0.17.5`.
 
-## 3. Reproducible Commands
+The lockfile includes 424 packages, not all of which are active in every build. The local WasmEdge patch removes the old `reqwest@0.11.27` build downloader and disables `standalone`. Cargo-audit in run 758 reported four allowed unmaintained warnings; `deny.toml` separately contains a scoped chrono unmaintained-advisory ignore. See [dependency disposition](../phase4c/DEPENDENCY_ADVISORY_DISPOSITION.md).
+
+## 3. Reproducible commands and evidence boundaries
 
 ```bash
-# Formatting check
 cargo fmt --all -- --check
-
-# Clippy (warnings denied on core & newly modified crates; see host note below for ambient-node on macOS)
-cargo clippy --no-deps -p trust-governance -p zk-prover -p mesh-coordinator -p api-server -p wasm-engine -p federated-learning -p ailee-trust-layer -p ambient-vcp-cli --all-targets -- -D warnings
-
-# Release workspace build
-cargo build --release --workspace
-
-# Core & Phase 4A/4B crate tests
-cargo test -p trust-governance -p zk-prover -p mesh-coordinator -p wasm-engine -p federated-learning -p ailee-trust-layer -p ambient-vcp-cli
-cargo test -p ambient-node --test '*'
-
-# Deterministic first-principles simulation campaign (writes docs/qualification/phase4b/simulation_results.json)
-cargo test -p mesh-coordinator --test phase4b_simulation_campaign -- --nocapture
-
-# Live PostgreSQL migration + integration verification
-export DATABASE_URL="postgres://postgres@localhost:55434/ambient_vcp_test"
-export TEST_DATABASE_URL="postgres://postgres@localhost:55434/ambient_vcp_test"
-cargo test -p api-server -- --test-threads=1
-
-# WasmEdge runtime feature test (Linux / CI host with WasmEdge 0.13.4 SDK)
-cargo test -p wasm-engine --features wasm-runtime --verbose
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -p mesh-coordinator --test phase4b_reference_oracles
+cargo test --locked -p mesh-coordinator --test phase4b_simulation_campaign -- --nocapture
+cargo test --locked -p wasm-engine --features wasm-runtime --verbose
 ```
 
-## 4. Local Observed Results Summary
+The simulation writes `simulation_results.json`. Run 758 compared two replays with the committed JSON after removing `recovery_latency_us`, then hashing Python `json.dumps(..., sort_keys=True)` bytes; all three canonical digests were `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`. Raw file checksums include measured timing and can differ between reruns. For database, Docker, supply-chain, security, and complete gate commands, use the pinned workflow definitions and [CI qualification report](../phase4c/CI_QUALIFICATION.md).
+
+The `v3.2.0` commit is a historical reference; it was not experimentally executed in the comparative campaign. Candidate observations use synthetic fixtures. Assignment feasibility does not establish task completion, and the finite oracles do not establish an unbounded proof.
+
+## 4. Historical Local Results (Earlier Phase 4B Run)
 
 - **`cargo fmt --all -- --check`**: Passed.
 - **`cargo clippy --no-deps ... -- -D warnings`** (`trust-governance`, `zk-prover`, `mesh-coordinator`, `api-server`, `wasm-engine`, `federated-learning`, `ailee-trust-layer`, `ambient-vcp-cli`): Passed with 0 warnings.

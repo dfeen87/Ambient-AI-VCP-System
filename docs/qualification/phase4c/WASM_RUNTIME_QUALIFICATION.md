@@ -1,10 +1,13 @@
 # Phase 4C — Native WasmEdge Runtime Qualification
 
-**Code Candidate Commit:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`  
+**Historical code candidate:** `f5b81c1fce3deb5fcbd8d0810ae29db267fab218`
+**Current verified checkpoint:** `5a4a1d3cce52896f5379a4630d5786a3cc752030` ([run 758](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50317883779))
 **Prior Broken Baseline:** `3d3733b52e269197f17368bfa3c44f66f3951fa5` (5 SDK compilation failures against `wasmedge-sdk@0.13.2` / WasmEdge `0.13.5`)  
 **Hosted Qualification Job:** CI Run [`49924226880` / Job `153870639741`](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49924226880/job/153870639741)
 
 ---
+
+> The test matrix below records the historical run on `f5b81c1`. Later run `49937339193` exposed a native start-function stall and Docker cleanup failure. The subsequent correction rejects **all** WASM start sections before native loading, including benign starts; it does not prove native interruption of start functions or general execution termination. See [the corrective note](../phase4c1/CI_BLOCKER_CORRECTIVE_NOTE.md). Run 758 passed native and Docker qualification on the verified checkpoint.
 
 ## 1. Root Cause & Remediation Summary
 
@@ -19,18 +22,18 @@ The prior workspace compiled under default features (`wasm-runtime` disabled), m
 | `vm.run_func(..., params!(...))` wrong arity | Typed `FuncType::args()` inspection encoding JSON numeric arguments into `WasmVal::from_i32(...)` via `tokio::task::spawn_blocking`, using `vm.run_func_with_timeout(Some("module"), ..., call_timeout)` on glibc Linux or `vm.run_func` otherwise, wrapped by outer `tokio::time::timeout` |
 
 Additionally:
-- Implemented real repeated execution check in `WasmEngine::verify_call_determinism` ([lib.rs](file:///Users/donfeeney/.gemini/antigravity/scratch/Ambient-AI-VCP-System/crates/wasm-engine/src/lib.rs#L334)) rather than a stubbed return value.
+- Implemented real repeated execution check in `WasmEngine::verify_call_determinism` ([lib.rs](../../../crates/wasm-engine/src/lib.rs#L334)) rather than a stubbed return value.
 - Gated `test_wasm_runtime_disabled_path_returns_runtime_error_for_existing_module` with `#[cfg(not(feature = "wasm-runtime"))]` and replaced `.unwrap()` on the process-env test `Mutex` with `.unwrap_or_else(|e| e.into_inner())` in `f5b81c1` after observing mutex poisoning in run `49923262983`.
 
 ---
 
 ## 2. Substantive Sandbox Security Claims
 
-- **Security Property:** Untrusted WASM payloads execute deterministically within confined filesystem roots, default-deny WASI/host imports, hard linear-memory page caps, instruction cost limits, and bounded timeouts, returning explicit `WasmError` diagnostics on violations without crashing or mutating host state.
+- **Intended controls:** Confined module paths, default-deny WASI/host imports, memory limits, instruction costs and timeouts are exercised by bounded tests. These tests do not establish general deterministic execution, native process isolation, universal termination, or absence of host mutation.
 - **Assumptions:** Pinned WasmEdge `0.13.5` C shared library (`libwasmedge.so`) installed via integrity-verified SHA-256 tarball (`.github/actions/setup-rust-wasmedge/action.yml` & `Dockerfile`), and guest calls operate within declared `WasmLimits`.
 - **Authoritative Enforcement Boundary:**
   - Path confinement: `WasmEngine::validate_module_path` (canonicalized workspace/module root prefix check).
-  - Config, import filter, and execution VM: `WasmEngine::execute_wasmedge` ([lib.rs](file:///Users/donfeeney/.gemini/antigravity/scratch/Ambient-AI-VCP-System/crates/wasm-engine/src/lib.rs#L142)), `Statistics::set_cost_table(&[1u64; 512])`, `set_cost_limit(max_instructions)`.
+  - Config, import filter, and execution VM: `WasmEngine::execute_wasmedge` ([lib.rs](../../../crates/wasm-engine/src/lib.rs#L142)), `Statistics::set_cost_table(&[1u64; 512])`, `set_cost_limit(max_instructions)`.
 - **Implementation Paths:**
   - `crates/wasm-engine/src/lib.rs`
   - `crates/wasm-engine/src/limits.rs`
@@ -64,7 +67,7 @@ Inside `test_wasmedge_positive_execution_and_negative_sandbox_boundaries` and si
 | WASI filesystem/network disabled (`filesystem_access=false, network_access=false`) on WASI-importing module | Negative sandbox | Default-deny pre-instantiation rejection (`wasi_snapshot_preview1` blocked) | Passed (`ok`) |
 | Unauthorized custom host import (`env::forbidden_host_call`) | Negative sandbox | Pre-instantiation rejection of unauthorized import | Passed (`ok`) |
 | Linear memory expansion exceeding strict limit (`16` pages = `1 MiB`) | Negative resource limit | `memory.grow` capped / rejected cleanly | Passed (`ok`) |
-| Infinite loop infinite instruction spin | Negative compute limit | Halted cleanly by WasmEdge instruction cost limit (`set_cost_limit`) | Passed (`ok`) |
+| Infinite loop infinite instruction spin | Negative compute limit | Returned a failed result under the configured cost limit and timeout; the timing does not isolate the mechanism | Passed (`ok`) |
 | Unsupported runtime variant (`Wasmer`) & zero-limit rejection | Negative failure propagation | Explicit `WasmError`, no silent fallback | Passed (`ok`) |
 
 Without `--features wasm-runtime` (Core CI + macOS local verification), `wasm-engine` passes `6/6` tests including `test_wasm_runtime_disabled_path_returns_runtime_error_for_existing_module` verifying fail-closed `RuntimeError` when native WASM support is not compiled in.
@@ -73,5 +76,5 @@ Without `--features wasm-runtime` (Core CI + macOS local verification), `wasm-en
 
 ## 4. Residual Limitations
 
-- `wasmedge-sdk@0.13.2` pulls `wasmedge-sys@0.17.5` whose optional `[build-dependencies] reqwest@0.11.27` is the sole remaining source of 8 `cargo-audit` CVEs in `Cargo.lock` (see [`DEPENDENCY_ADVISORY_DISPOSITION.md`](file:///Users/donfeeney/.gemini/antigravity/scratch/Ambient-AI-VCP-System/docs/qualification/phase4c/DEPENDENCY_ADVISORY_DISPOSITION.md)).
-- WasmEdge C-level `run_func_with_timeout` is enabled under `target_env = "gnu"`; non-glibc hosts rely on WasmEdge instruction cost metering plus outer `tokio::time::timeout` (which cancels waiter awaiting while `spawn_blocking` completes at the instruction cost boundary).
+- The historical eight-advisory `wasmedge-sys` build dependency path was removed by a local patch. The patch rejects `standalone`; see [dependency disposition](DEPENDENCY_ADVISORY_DISPOSITION.md).
+- WasmEdge C-level `run_func_with_timeout` is enabled under `target_env = "gnu"`; non-glibc hosts rely on WasmEdge instruction cost metering plus outer `tokio::time::timeout` (the outer timeout can stop waiting without proving that a native worker has stopped).

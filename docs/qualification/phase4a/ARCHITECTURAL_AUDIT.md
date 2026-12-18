@@ -1,5 +1,7 @@
 # Phase 4A Architectural Audit — Ambient AI + VCP (`v3.2.0` Baseline)
 
+> **Historical Phase 4A record:** The historical CI configuration described below is retained for context. The verified checkpoint `5a4a1d3cce52896f5379a4630d5786a3cc752030` uses the current pinned toolchain, committed lockfile, and WasmEdge 0.13.5 setup; see [CI qualification](../phase4c/CI_QUALIFICATION.md).
+
 **Baseline Branch:** `main`  
 **Baseline Commit:** `92b641d3b7164f39e9f94bc192880145eab283dd`  
 **Development Branch:** `feat/v4-resilient-infrastructure`  
@@ -20,7 +22,7 @@ The workspace at baseline (`Cargo.toml`, `version = "3.2.0"`, `edition = "2021"`
 - `crates/cli`: CLI entrypoint (`ambient-vcp`).
 
 `.github/workflows/ci.yml` defines three jobs triggered on `push`/`pull_request` to `main`:
-1. `Test`: installs WasmEdge 0.13.4 on `ubuntu-latest`, runs `cargo test --verbose --all`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`.
+1. Historical `Test`: installed WasmEdge 0.13.4 on `ubuntu-latest`, ran `cargo test --verbose --all`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`.
 2. `Build`: builds `target/release/ambient-vcp`.
 3. `Migrations`: boots PostgreSQL 16 and runs `cargo test -p api-server --test migration_sql_smoke -- --nocapture`.
 
