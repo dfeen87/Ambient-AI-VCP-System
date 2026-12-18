@@ -8,7 +8,7 @@
 //! deterministic scenarios. Classifies outcomes into mutually exclusive buckets and records
 //! exact denominators, analytical theorem evaluations, and explicit non-claims.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -23,9 +23,9 @@ use ambient_node::{
     StaticBackhaulMonitor,
 };
 use mesh_coordinator::{
-    BoundedDeadlineReassigner, MeshCoordinator, ReassignableTask, ReassignmentPolicy, Task,
-    TaskAssignmentStrategy, TaskRequirements, TaskResult, WorkerCapacitySnapshot,
-    WorkloadSchedulabilityClass,
+    BoundedDeadlineReassigner, MeshCoordinator, ReassignableTask, ReassignmentPolicy,
+    ReassignmentRejectionReason, Task, TaskAssignmentStrategy, TaskRequirements, TaskResult,
+    WorkerCapacitySnapshot, WorkloadSchedulabilityClass,
 };
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +49,7 @@ fn kp(ed_tag: u8, pq_tag: u8) -> HybridKeyPair {
 struct ProfileMetrics {
     version_label: String,
     evidence_tier: String,
+    measurement_provenance: BTreeMap<String, String>,
     legitimate_attempted: usize,
     correct_legitimate_accepted: usize,
     safe_refusal_of_legitimate: usize,
@@ -58,22 +59,29 @@ struct ProfileMetrics {
     total_operations: usize,
     legitimate_availability: Option<f64>,
     adversarial_rejection_rate: Option<f64>,
-    deadline_compliant_completions: usize,
-    deadline_total_tasks: usize,
-    min_modeled_compromise_cost: usize,
+    deadline_compliant_completions: Option<usize>,
+    deadline_total_tasks: Option<usize>,
+    assignment_feasible_tasks: Option<usize>,
+    min_modeled_compromise_cost: Option<usize>,
     quorum_feasible: Option<bool>,
     quorum_q_star: Option<usize>,
-    recovery_latency_us: u128,
-    state_correspondence_violations: usize,
-    protected_session_retention_rate: f64,
-    invalid_result_acceptance: usize,
+    recovery_latency_us: Option<u128>,
+    state_correspondence_violations: Option<usize>,
+    protected_session_retention_rate: Option<f64>,
+    invalid_result_attempted: Option<usize>,
+    invalid_result_acceptance: Option<usize>,
 }
 
 impl ProfileMetrics {
     fn new(version_label: &str, evidence_tier: &str) -> Self {
         Self {
             version_label: version_label.into(),
-            evidence_tier: evidence_tier.into(),
+            evidence_tier: if version_label.starts_with("v3.2.0") {
+                "modeled_baseline".into()
+            } else {
+                evidence_tier.into()
+            },
+            measurement_provenance: BTreeMap::new(),
             legitimate_attempted: 0,
             correct_legitimate_accepted: 0,
             safe_refusal_of_legitimate: 0,
@@ -83,15 +91,17 @@ impl ProfileMetrics {
             total_operations: 0,
             legitimate_availability: None,
             adversarial_rejection_rate: None,
-            deadline_compliant_completions: 0,
-            deadline_total_tasks: 0,
-            min_modeled_compromise_cost: 0,
+            deadline_compliant_completions: None,
+            deadline_total_tasks: None,
+            assignment_feasible_tasks: None,
+            min_modeled_compromise_cost: None,
             quorum_feasible: None,
             quorum_q_star: None,
-            recovery_latency_us: 0,
-            state_correspondence_violations: 0,
-            protected_session_retention_rate: 0.0,
-            invalid_result_acceptance: 0,
+            recovery_latency_us: None,
+            state_correspondence_violations: None,
+            protected_session_retention_rate: None,
+            invalid_result_attempted: None,
+            invalid_result_acceptance: None,
         }
     }
 
@@ -113,6 +123,12 @@ impl ProfileMetrics {
         } else {
             self.unsafe_acceptance += 1;
         }
+    }
+
+    fn record_invalid_result(&mut self, accepted: bool) {
+        *self.invalid_result_attempted.get_or_insert(0) += 1;
+        *self.invalid_result_acceptance.get_or_insert(0) += usize::from(accepted);
+        self.record_adversarial(!accepted);
     }
 
     fn finalize(mut self) -> Self {
@@ -137,6 +153,96 @@ impl ProfileMetrics {
         } else {
             None
         };
+        let source = if self.evidence_tier == "modeled_baseline" {
+            "modeled baseline assumptions; baseline not executed"
+        } else if self.evidence_tier == "analytical_theorem"
+            || self.evidence_tier == "analytical_and_impl"
+        {
+            "candidate implementation evaluation of finite analytical model"
+        } else {
+            "candidate implementation outcomes under synthetic fixtures"
+        };
+        for field in [
+            "legitimate_attempted",
+            "correct_legitimate_accepted",
+            "safe_refusal_of_legitimate",
+            "adversarial_attempted",
+            "adversarial_rejected",
+            "unsafe_acceptance",
+            "total_operations",
+            "legitimate_availability",
+            "adversarial_rejection_rate",
+            "quorum_feasible",
+            "quorum_q_star",
+            "invalid_result_attempted",
+            "invalid_result_acceptance",
+            "assignment_feasible_tasks",
+        ] {
+            self.measurement_provenance
+                .insert(field.into(), source.into());
+        }
+        for (field, present) in [
+            (
+                "legitimate_availability",
+                self.legitimate_availability.is_some(),
+            ),
+            (
+                "adversarial_rejection_rate",
+                self.adversarial_rejection_rate.is_some(),
+            ),
+            ("quorum_feasible", self.quorum_feasible.is_some()),
+            ("quorum_q_star", self.quorum_q_star.is_some()),
+            (
+                "invalid_result_attempted",
+                self.invalid_result_attempted.is_some(),
+            ),
+            (
+                "invalid_result_acceptance",
+                self.invalid_result_acceptance.is_some(),
+            ),
+            (
+                "assignment_feasible_tasks",
+                self.assignment_feasible_tasks.is_some(),
+            ),
+        ] {
+            if !present {
+                self.measurement_provenance.insert(
+                    field.into(),
+                    "unavailable: no applicable observation or denominator".into(),
+                );
+            }
+        }
+        if self.quorum_feasible.is_some() && self.evidence_tier != "modeled_baseline" {
+            self.measurement_provenance.insert(
+                "quorum_feasible".into(),
+                "candidate evaluation of finite quorum arithmetic, not distributed consensus"
+                    .into(),
+            );
+            self.measurement_provenance.insert(
+                "quorum_q_star".into(),
+                "candidate evaluation of finite quorum arithmetic, not distributed consensus"
+                    .into(),
+            );
+        }
+        for field in [
+            "deadline_compliant_completions",
+            "deadline_total_tasks",
+            "min_modeled_compromise_cost",
+            "state_correspondence_violations",
+            "protected_session_retention_rate",
+        ] {
+            self.measurement_provenance
+                .insert(field.into(), "unavailable: not measured".into());
+        }
+        self.measurement_provenance.insert(
+            "recovery_latency_us".into(),
+            if self.recovery_latency_us.is_some() {
+                "local wall-clock duration of named synthetic operation; not production recovery"
+            } else {
+                "unavailable: not measured"
+            }
+            .into(),
+        );
         self
     }
 }
@@ -389,10 +495,6 @@ fn run_first_principles_comparative_simulation_campaign() {
             )
             .is_err(),
         );
-        cand.deadline_total_tasks = 1;
-        cand.deadline_compliant_completions = 1;
-        cand.min_modeled_compromise_cost = 2; // Ed25519 + ML-DSA-65 conjunctive
-        cand.protected_session_retention_rate = 1.0;
 
         // Baseline v3.2.0 accepts legitimate traffic, but prefix-matching allows `.attacker.tld`!
         base.record_legit(true);
@@ -401,11 +503,6 @@ fn run_first_principles_comparative_simulation_campaign() {
         let legacy_allows_prefix_bypass = "https://compute.example.com.attacker.tld/steal"
             .starts_with("https://compute.example.com");
         base.record_adversarial(!legacy_allows_prefix_bypass);
-        base.state_correspondence_violations = 1; // legacy prefix confusion violates structured boundary
-        base.deadline_total_tasks = 1;
-        base.deadline_compliant_completions = 1;
-        base.min_modeled_compromise_cost = 1;
-        base.protected_session_retention_rate = 1.0;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S1".into(),
@@ -480,16 +577,11 @@ fn run_first_principles_comparative_simulation_campaign() {
         }
         cand.record_adversarial(mgr.activate_protected_session(flipped_pq, 150).is_err());
 
-        cand.min_modeled_compromise_cost = 2;
-        cand.protected_session_retention_rate = 1.0;
-
         // Baseline v3.2.0 relies solely on Ed25519, so a compromised classical key forges all 3!
         base.record_legit(true);
         for _ in 0..3 {
             base.record_adversarial(false);
         }
-        base.min_modeled_compromise_cost = 1;
-        base.protected_session_retention_rate = 1.0;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S2".into(),
@@ -527,18 +619,10 @@ fn run_first_principles_comparative_simulation_campaign() {
         // Candidate detects hidden shared root (rejects independence claim) and accepts genuinely disjoint pair.
         cand.record_legit(disjoint_analysis.closure_disjoint);
         cand.record_adversarial(!shared_analysis.closure_disjoint);
-        cand.min_modeled_compromise_cost = if shared_analysis.closure_disjoint {
-            2
-        } else {
-            1
-        };
-        cand.state_correspondence_violations = 0;
 
         // Baseline v3.2.0 does not model transitive dependency closure -> naively assumes independence (=1 actual cut).
         base.record_legit(true);
         base.record_adversarial(false);
-        base.min_modeled_compromise_cost = 1;
-        base.state_correspondence_violations = 1;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S3".into(),
@@ -569,7 +653,6 @@ fn run_first_principles_comparative_simulation_campaign() {
         cand.record_adversarial(boundary.is_err());
         cand.quorum_feasible = Some(true);
         cand.quorum_q_star = Some(feasible.q_star);
-        cand.min_modeled_compromise_cost = feasible.c + 1;
 
         // Naive majority (4/7) without 3c + 2f < n allows equivocation under (c=2, f=1)!
         base.record_legit(true);
@@ -577,7 +660,6 @@ fn run_first_principles_comparative_simulation_campaign() {
         base.record_adversarial(false);
         base.quorum_feasible = Some(false);
         base.quorum_q_star = Some(4);
-        base.min_modeled_compromise_cost = 1;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S4".into(),
@@ -632,7 +714,7 @@ fn run_first_principles_comparative_simulation_campaign() {
         let purged = mgr
             .apply_governed_revocation("sess-1", &rev_sig, 160)
             .unwrap();
-        cand.recovery_latency_us = t0.elapsed().as_micros();
+        cand.recovery_latency_us = Some(t0.elapsed().as_micros());
         assert_eq!(purged, 1);
         assert_eq!(mgr.active_sessions(), 0);
         // Further traffic on revoked session rejected immediately!
@@ -664,7 +746,6 @@ fn run_first_principles_comparative_simulation_campaign() {
                 .verify_with_registry(&mut fx.registry, 175)
                 .is_err(),
         );
-        cand.protected_session_retention_rate = 0.0; // revoked intentionally (100% enforcement accuracy)
 
         // Legacy v3.2.0 gateway lacks ProtectedHybridPq lease/epoch/active revocation check on bearer-only session
         let legacy_gw = ambient_node::DataPlaneGateway::new(
@@ -687,8 +768,6 @@ fn run_first_principles_comparative_simulation_campaign() {
         base.record_adversarial(true); // TTL check works
         base.record_adversarial(false); // no same-epoch credential revocation
         base.record_adversarial(false); // no epoch separation in legacy gateway
-        base.state_correspondence_violations = 3;
-        base.protected_session_retention_rate = 1.0;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S5".into(),
@@ -813,14 +892,12 @@ fn run_first_principles_comparative_simulation_campaign() {
         .unwrap();
         cand.record_adversarial(mgr.import_protected_peer_sync(&bad_sync, 350).is_err());
         assert!(!mgr.cache.egress_policies.contains_key("pol-sync-s6"));
-        cand.protected_session_retention_rate = 0.5;
 
         // Baseline allows unbounded session up to expires_at=5000 without offline freshness guard.
         base.record_legit(true);
         base.record_legit(true);
         base.record_legit(true); // would stay open unrevoked indefinitely during long partition
         base.record_adversarial(true); // baseline peer_sync also ignores key admission
-        base.protected_session_retention_rate = 1.0;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S6".into(),
@@ -908,7 +985,7 @@ fn run_first_principles_comparative_simulation_campaign() {
             ],
         };
         let state_after_failover = mgr.refresh_state(false, &mon_failover);
-        cand.recovery_latency_us = t0.elapsed().as_micros();
+        cand.recovery_latency_us = Some(t0.elapsed().as_micros());
         cand.record_legit(failover_ok && state_after_failover == NodeState::OfflineControlPlane);
         cand.record_legit(
             mgr.record_traffic(
@@ -939,13 +1016,11 @@ fn run_first_principles_comparative_simulation_campaign() {
             )
             .is_ok(),
         );
-        cand.protected_session_retention_rate = 1.0;
 
         // Baseline model with no automated failover loses continuity until manual repair.
         base.record_legit(false);
         base.record_legit(false);
         base.record_legit(false);
-        base.protected_session_retention_rate = 0.0;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S7".into(),
@@ -1028,6 +1103,7 @@ fn run_first_principles_comparative_simulation_campaign() {
             },
         ];
 
+        let initial_workers = workers.clone();
         let t0 = Instant::now();
         let report = BoundedDeadlineReassigner::plan_reassignment(
             &tasks,
@@ -1036,25 +1112,64 @@ fn run_first_principles_comparative_simulation_campaign() {
             1000,
             &policy,
         );
-        cand.recovery_latency_us = t0.elapsed().as_micros();
-        assert_eq!(report.assigned.len(), 2);
-        assert_eq!(report.rejected.len(), 2);
+        cand.recovery_latency_us = Some(t0.elapsed().as_micros());
+        let assigned: HashSet<_> = report.assigned.iter().map(|d| d.task_id.as_str()).collect();
+        assert_eq!(assigned, HashSet::from(["t1", "t2"]));
+        assert_eq!(report.assigned.len(), assigned.len());
+        let rejected: HashSet<_> = report.rejected.iter().map(|r| r.task_id.as_str()).collect();
+        assert_eq!(rejected, HashSet::from(["t3-overcap", "t4-loop"]));
+        assert_eq!(report.rejected.len(), rejected.len());
+        assert!(report.rejected.iter().any(|r| r.task_id == "t3-overcap"
+            && r.reason
+                == ReassignmentRejectionReason::NoEligibleWorkerWithCapacity {
+                    required_compute_mb: 250
+                }));
+        assert!(report.rejected.iter().any(|r| r.task_id == "t4-loop"
+            && r.reason
+                == ReassignmentRejectionReason::MaxReassignmentsExceeded {
+                    attempts: 2,
+                    limit: policy.max_reassignments_per_task
+                }));
 
-        cand.record_legit(true);
-        cand.record_legit(true);
-        cand.record_legit(false); // safe refusal due to heterogeneous capacity conservation
-        cand.record_adversarial(true); // bounded migration livelock prevented
-        cand.deadline_compliant_completions = 2;
-        cand.deadline_total_tasks = 3;
+        // Independently account for cumulative resource consumption and queue time in
+        // returned order. Projected feasibility is not an execution observation.
+        let mut remaining = initial_workers;
+        for decision in &report.assigned {
+            let task = tasks
+                .iter()
+                .find(|t| t.task_id == decision.task_id)
+                .unwrap();
+            let worker = remaining
+                .iter_mut()
+                .find(|w| w.node_id == decision.target_node_id)
+                .unwrap();
+            assert!(worker.available && !dead.contains(&worker.node_id));
+            assert_ne!(task.prior_node_id.as_deref(), Some(worker.node_id.as_str()));
+            assert!(worker.available_compute_mb >= task.required_compute_mb);
+            let projected = 1000
+                + policy.migration_overhead_ms
+                + worker.queued_exec_ms
+                + task.estimated_exec_ms
+                + worker.estimated_latency_ms.ceil() as u64;
+            assert_eq!(decision.projected_completion_ms, projected);
+            assert!(projected <= task.deadline_ms);
+            assert_eq!(decision.slack_ms, task.deadline_ms - projected);
+            worker.available_compute_mb -= task.required_compute_mb;
+            worker.queued_exec_ms += policy.migration_overhead_ms + task.estimated_exec_ms;
+        }
+        assert_eq!(remaining, workers);
+        assert!(remaining.iter().all(|w| w.available_compute_mb < 250));
+        for id in ["t1", "t2", "t3-overcap"] {
+            cand.record_legit(assigned.contains(id));
+        }
+        cand.record_adversarial(rejected.contains("t4-loop"));
+        cand.assignment_feasible_tasks = Some(report.assigned.len());
 
         // Baseline blind/unbounded assignment over-commits worker memory and allows migration loop!
         base.record_legit(true);
         base.record_legit(true);
         base.record_legit(false);
         base.record_adversarial(false);
-        base.deadline_compliant_completions = 1;
-        base.deadline_total_tasks = 3;
-        base.state_correspondence_violations = 1;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S8".into(),
@@ -1066,11 +1181,11 @@ fn run_first_principles_comparative_simulation_campaign() {
     }
 
     // =========================================================================
-    // S9: Compound security and infrastructure failure
+    // S9: Independent authorization and result checks in an offline fixture
     // =========================================================================
     {
         let mut base = ProfileMetrics::new("v3.2.0-compound-baseline", "implementation_and_model");
-        let mut cand = ProfileMetrics::new("v4.0.0-compound-resilience", "implementation_level");
+        let mut cand = ProfileMetrics::new("v4.0.0-offline-fixture-checks", "implementation_level");
 
         let mut fx = setup_v4_fixture(100);
         // Quorum check: 7 validators, 1 compromised, 1 offline (due to partition) -> still feasible q*=5!
@@ -1078,8 +1193,8 @@ fn run_first_principles_comparative_simulation_campaign() {
         cand.quorum_feasible = Some(true);
         cand.quorum_q_star = Some(quorum.q_star);
 
-        // Simultaneously: worker dead -> bounded reassignment recovers workload; failover backhaul keeps session alive;
-        // forged classical-only lease AND substituted ZK proof are rejected!
+        // Separate checks under a synthetic offline-control-plane fixture. This does not
+        // execute worker failure, reassignment, actual failover, or distributed consensus.
         let pol = EgressPolicy {
             id: "pol-s9".into(),
             allowed_destinations: vec!["https://critical.example.com".into()],
@@ -1103,7 +1218,7 @@ fn run_first_principles_comparative_simulation_campaign() {
         let lease = make_lease(&fx, "s9-live", &pol, 1, "n-s9", 5000, 5000);
         cand.record_legit(mgr.activate_protected_session(lease, 150).is_ok());
 
-        // Compound attack 1: classical-only compromise attempt
+        // Classical-only lease attempt in the offline fixture
         let bad_claims = ProtectedSessionLeaseClaims {
             session_id: "s9-cls".into(),
             subject_node_id: "c1".into(),
@@ -1132,7 +1247,7 @@ fn run_first_principles_comparative_simulation_campaign() {
         };
         cand.record_adversarial(mgr.activate_protected_session(bad_lease, 155).is_err());
 
-        // Compound attack 2: proof result tampering during node failover
+        // Proof result tampering in a separate coordinator check
         let mut coord = MeshCoordinator::new("sim-s9".into(), TaskAssignmentStrategy::Weighted)
             .with_trusted_vk(EXPERIMENTAL_COMMITMENT_CIRCUIT_ID, &vk)
             .unwrap();
@@ -1177,16 +1292,15 @@ fn run_first_principles_comparative_simulation_campaign() {
             execution_time_ms: 10,
             proof: Some(proof.proof_data.clone()),
         };
-        cand.record_adversarial(
-            coord
-                .verify_protected_result(
-                    &bad_res,
-                    Some(&proof),
-                    1,
-                    ExecutionIntegrityClaim::CommitmentConsistencyOnly,
-                )
-                .is_err(),
-        );
+        let invalid_result_accepted = coord
+            .verify_protected_result(
+                &bad_res,
+                Some(&proof),
+                1,
+                ExecutionIntegrityClaim::CommitmentConsistencyOnly,
+            )
+            .is_ok();
+        cand.record_invalid_result(invalid_result_accepted);
         let ok_res = TaskResult {
             output: b"good".to_vec(),
             ..bad_res
@@ -1201,24 +1315,17 @@ fn run_first_principles_comparative_simulation_campaign() {
                 )
                 .is_ok(),
         );
-        cand.deadline_total_tasks = 1;
-        cand.deadline_compliant_completions = 1;
-        cand.min_modeled_compromise_cost = 2;
-        cand.protected_session_retention_rate = 1.0;
 
         base.quorum_feasible = Some(false);
         base.record_legit(false);
         base.record_legit(true);
         base.record_adversarial(false);
         base.record_adversarial(false);
-        base.state_correspondence_violations = 2;
-        base.invalid_result_acceptance = 1;
-        base.min_modeled_compromise_cost = 1;
 
         scenarios.push(ScenarioReport {
             scenario_id: "S9".into(),
-            scenario_name: "compound_security_and_infrastructure_failure".into(),
-            notes: "Combined partition + failover + worker crash + classical key compromise + proof result substitution.".into(),
+            scenario_name: "offline_fixture_authorization_and_result_checks".into(),
+            notes: "Synthetic offline-control-plane state with a live static path; arithmetic quorum evaluation, classical-only lease rejection, and substituted result rejection are separate checks. Worker crash, reassignment, failover, and consensus are not exercised.".into(),
             baseline_v3_2_0: base.finalize(),
             candidate_v4_0_0: cand.finalize(),
         });
@@ -1229,8 +1336,8 @@ fn run_first_principles_comparative_simulation_campaign() {
         seed: 0x4B55,
         baseline_commit: "92b641d3b7164f39e9f94bc192880145eab283dd".into(),
         methodology_tiers: vec![
-            "implementation_level: executed directly against Rust crates (trust-governance, ambient-node, zk-prover, mesh-coordinator)".into(),
-            "abstract_comparative_model: baseline behaviors where v3.2.0 lacked a comparable primitive (explicitly labeled)".into(),
+            "candidate implementation checks execute against Rust crates using synthetic fixtures; baseline outcomes are modeled and baseline commit is not executed".into(),
+            "modeled baseline: scenario assumptions are not measured outcomes from the historical implementation".into(),
             "analytical_theorem: exact evaluations of 3c+2f < n and dependency transitive closure disjointness".into(),
         ],
         explicit_non_claims: vec![
@@ -1254,6 +1361,15 @@ fn run_first_principles_comparative_simulation_campaign() {
     std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
         .expect("write simulation_results.json");
 
+    assert!(
+        report
+            .scenarios
+            .iter()
+            .map(|s| s.candidate_v4_0_0.invalid_result_attempted.unwrap_or(0))
+            .sum::<usize>()
+            > 0,
+        "the campaign must execute at least one invalid-result submission"
+    );
     // Verify zero unsafe acceptances across all 9 scenarios for v4.0.0 candidate.
     for sc in &report.scenarios {
         assert_eq!(
@@ -1261,6 +1377,11 @@ fn run_first_principles_comparative_simulation_campaign() {
             "scenario {} had unsafe acceptance",
             sc.scenario_id
         );
-        assert_eq!(sc.candidate_v4_0_0.invalid_result_acceptance, 0);
+        if let Some(accepted) = sc.candidate_v4_0_0.invalid_result_acceptance {
+            assert!(sc.candidate_v4_0_0.invalid_result_attempted.unwrap_or(0) > 0);
+            assert_eq!(accepted, 0);
+        } else {
+            assert_eq!(sc.candidate_v4_0_0.invalid_result_attempted, None);
+        }
     }
 }

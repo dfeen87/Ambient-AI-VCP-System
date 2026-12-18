@@ -1,5 +1,7 @@
 # Phase 4B Final Qualification Report — `v4.0.0 — Resilient Distributed Intelligence and Verifiable Infrastructure`
 
+> **Current qualification boundary:** The ten-job hosted engineering pass applies to commit `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c` ([CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816)). Later scientific corrections require their own hosted CI run. The historical comparison described below is modeled, not an execution of the pinned baseline; see [the updated simulation report](FIRST_PRINCIPLES_SIMULATION_REPORT.md).
+
 **Author:** Don Michael Feeney Jr.  
 **Branch / PR:** `feat/v4-resilient-infrastructure` ([PR #266](https://github.com/dfeen87/Ambient-AI-VCP-System/pull/266))  
 **Original v3.2.0 Baseline:** `92b641d3b7164f39e9f94bc192880145eab283dd`  

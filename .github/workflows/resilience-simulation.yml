@@ -32,6 +32,7 @@ jobs:
           }
 
           COMMITTED_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
+          cargo test --locked -p mesh-coordinator --test phase4b_reference_oracles
           cargo test --locked -p mesh-coordinator --test phase4b_simulation_campaign -- --nocapture
           RUN1_HASH="$(normalize_json docs/qualification/phase4b/simulation_results.json)"
           cp docs/qualification/phase4b/simulation_results.json /tmp/sim_run1.json
@@ -52,7 +53,11 @@ jobs:
           for s in d["scenarios"]:
               c = s["candidate_v4_0_0"]
               assert c["unsafe_acceptance"] == 0, s["scenario_id"]
-              assert c["invalid_result_acceptance"] == 0, s["scenario_id"]
+              if c["invalid_result_attempted"]:
+                  assert c["invalid_result_acceptance"] == 0, s["scenario_id"]
+              else:
+                  assert c["invalid_result_acceptance"] is None, s["scenario_id"]
+          assert sum(s["candidate_v4_0_0"]["invalid_result_attempted"] or 0 for s in d["scenarios"]) > 0
           print("Verified 9 scenarios at git SHA", os.environ.get("GITHUB_SHA", "local"), ": zero unsafe acceptances")
           '
           sha256sum docs/qualification/phase4b/simulation_results.json > /tmp/sim_evidence.sha256

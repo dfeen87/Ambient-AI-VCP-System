@@ -279,10 +279,8 @@ impl DependencyGraph {
             .cloned()
             .collect();
 
-        // Precompute blast radius B({r}) for prior failures and each candidate root.
-        let prior_vec: Vec<&str> = prior_failures.iter().copied().collect();
-        let prior_closure = self.transitive_closure(&prior_vec);
-
+        // A failed dependency compromises entities that transitively depend on it;
+        // the dependencies of a failed entity do not themselves fail by implication.
         let is_compromised_by = |root: &str, comp: &str| -> bool {
             // Component `comp` is compromised by initiating root `root` iff `root ∈ cl(comp)`
             // in the `entity -> depends_on` graph (i.e. `comp` transitively depends on `root`).
@@ -292,9 +290,11 @@ impl DependencyGraph {
         // Check if any target is already compromised under prior_failures alone (cost = 0).
         for &target in targets {
             if !target.is_empty()
-                && target
-                    .iter()
-                    .all(|&comp| !self.transitive_closure(&[comp]).is_disjoint(&prior_closure))
+                && target.iter().all(|&comp| {
+                    prior_failures
+                        .iter()
+                        .any(|root| is_compromised_by(root, comp))
+                })
             {
                 return Ok(Some((0, BTreeSet::new())));
             }
@@ -317,8 +317,9 @@ impl DependencyGraph {
             let mut masks = Vec::new();
             let mut reachable = true;
             for &comp in target {
-                let comp_already_hit =
-                    !self.transitive_closure(&[comp]).is_disjoint(&prior_closure);
+                let comp_already_hit = prior_failures
+                    .iter()
+                    .any(|root| is_compromised_by(root, comp));
                 if comp_already_hit {
                     continue;
                 }

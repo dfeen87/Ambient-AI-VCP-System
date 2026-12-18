@@ -1,5 +1,7 @@
 # Reproducibility & Verification Record (v4.0.0)
 
+> This is a historical environment record, not a fresh verification of subsequent changes. The ten successful hosted jobs for commit `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c` are in [CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816). Corrected candidate verification is pending its own hosted run. The lockfile and toolchain statements below describe the earlier run and may be stale.
+
 ## 1. Toolchain & Environment
 
 - **Rust Compiler:** `rustc 1.93.1 (01f6ddf75 2026-02-11)` (`aarch64-apple-darwin` local qualification host; hosted CI `ubuntu-latest` with `dtolnay/rust-toolchain@stable`)
