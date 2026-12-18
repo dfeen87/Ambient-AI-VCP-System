@@ -1,6 +1,6 @@
 # Phase 4B Final Qualification Report — `v4.0.0 — Resilient Distributed Intelligence and Verifiable Infrastructure`
 
-> **Current qualification boundary:** The ten-job hosted engineering pass applies to commit `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c` ([CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816)). Later scientific corrections require their own hosted CI run. The historical comparison described below is modeled, not an execution of the pinned baseline; see [the updated simulation report](FIRST_PRINCIPLES_SIMULATION_REPORT.md).
+> **Current qualification boundary:** The corrected code and evidence at PR head `5eedfaeb99c4455474c9ce9b32605fd5e32e78db` passed all ten jobs, including the mandatory gate, in [hosted CI run 757](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50316772666). GitHub tested merge commit `e193cdfa14a074f709f59c80529ab6210eea9219`, whose tree is identical to the PR head tree. The committed canonical digest and both hosted replays were `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`. The follow-up documentation commit does not change that verified code or evidence. The historical comparison described below is modeled, not an execution of the pinned baseline; see [the updated simulation report](FIRST_PRINCIPLES_SIMULATION_REPORT.md).
 
 **Author:** Don Michael Feeney Jr.  
 **Branch / PR:** `feat/v4-resilient-infrastructure` ([PR #266](https://github.com/dfeen87/Ambient-AI-VCP-System/pull/266))  

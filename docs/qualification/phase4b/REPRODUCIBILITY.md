@@ -1,6 +1,6 @@
 # Reproducibility & Verification Record (v4.0.0)
 
-> This is a historical environment record, not a fresh verification of subsequent changes. The ten successful hosted jobs for commit `6cbf0b638cf7c4d58f24a8e2251c105a52e8164c` are in [CI run 756](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/49940093816). Corrected candidate verification is pending its own hosted run. The lockfile and toolchain statements below describe the earlier run and may be stale.
+> This is a historical environment record; earlier toolchain statements below may be stale. The corrected code and evidence at PR head `5eedfaeb99c4455474c9ce9b32605fd5e32e78db` passed all ten jobs, including the mandatory gate, in [hosted CI run 757](https://github.com/dfeen87/Ambient-AI-VCP-System/actions/runs/50316772666). GitHub tested merge commit `e193cdfa14a074f709f59c80529ab6210eea9219`, whose tree is identical to the PR head tree. The committed canonical digest and both hosted replays were `df2031568d316d25f564c221c2768dd74191920d42291f74d3fb015e5883a0e4`. The follow-up documentation commit does not change that verified code or evidence.
 
 ## 1. Toolchain & Environment
 
