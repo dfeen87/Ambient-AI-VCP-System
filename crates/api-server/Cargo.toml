@@ -58,7 +58,7 @@ lazy_static = "1.4"
 
 # Environment variables
 dotenvy = "0.15"
-redis = { version = "0.25", features = ["tokio-comp"] }
+redis = { version = "1.8", features = ["tokio-comp"] }
 ipnet = "2.9"
 lettre = { version = "0.11", default-features = false, features = ["builder"] }
 
